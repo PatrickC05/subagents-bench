@@ -168,4 +168,8 @@ def assert_consistent(episode_dir: Path) -> dict[str, Any]:
         for rnd in a["rounds"]:
             assert set(rnd["judge_call_ids"]) | set(rnd["debate_call_ids"]) <= call_ids
     assert len({c["call_id"] for c in calls}) == len(calls)
+    assert {t["call_id"] for t in r["timers"] if t["call_id"]} <= call_ids
+    if "n_timers" in ep:
+        assert ep["n_timers"] == len(r["timers"])
+        assert ep["n_timer_interrupts"] == sum(1 for c in calls if c.get("interrupt_cause") == "timer")
     return r

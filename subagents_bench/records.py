@@ -30,7 +30,7 @@ from .tools import ToolOutput
 
 ROLES = ("orchestrator", "subagent", "arbiter", "debate")
 KINDS = ("calls", "tools", "steps", "spawns", "dispatches", "arbitrations", "inbox", "replies", "snapshots",
-         "transcript")
+         "timers", "transcript")
 POLL_SEC = 0.2
 ABORT_GRACE_SEC = 2.0  # an interrupted call not unwound by then is abandoned (its thread ends on its own)
 CHARS_PER_TOKEN = 4.0  # an aborted call's prompt estimate when no earlier call of the agent reported usage
@@ -338,7 +338,11 @@ class EpisodeRecorder:
                 self.episode.update(n_hints=len(hints),
                                     n_hints_delivered=sum(1 for h in hints if h["t_delivered"] is not None),
                                     n_questions=sum(1 for r in self.records["inbox"] if r["kind"] == "question"),
-                                    n_replies=len(self.records["replies"]))
+                                    n_replies=len(self.records["replies"]),
+                                    n_timers=len(self.records["timers"]),
+                                    n_timers_delivered=sum(1 for t in self.records["timers"]
+                                                           if t["outcome"] == "delivered"),
+                                    n_timer_interrupts=sum(1 for c in calls if c.get("interrupt_cause") == "timer"))
             self._write_episode()
             return self.episode
 
