@@ -98,8 +98,12 @@ class Orchestrator:
         self.rec.transcript(self.who, m, call_id)
 
     # Interactive interrupts (InteractiveOrchestrator): None, or when to abort the step's LLM call.
-    _interrupt: Callable[[CallCancel], bool] | None = None
+    _interrupt: Callable[[CallCancel], bool | str] | None = None
     last_interrupted = False  # the last step's call was interrupted
+    last_interrupt_cause: str | None = None  # and by what (message | timer)
+
+    def _on_interrupted(self, e: CallInterrupted, call_id: str | None, step: int) -> None:
+        """An interrupted call's partial reply is dropped (interactive timers keep it)."""
 
     def _note(self, step: int) -> str:
         return step_note(step, self.cfg.budget.orchestrator_steps, self.dispatches_left if self.subagents else None)
@@ -115,12 +119,16 @@ class Orchestrator:
             try:
                 r, call_id = self.rec.llm(self.who, self.rt.orch_client, self.system, self.messages, self.specs, step,
                                           self._interrupt)
-            except CallInterrupted as e:  # its partial reply is dropped; the next step delivers what interrupted it
+            except CallInterrupted as e:  # the next step delivers what interrupted it
                 interrupted, call_id = True, getattr(e, "call_id", None)
+                self.last_interrupt_cause = getattr(getattr(e, "cancel", None), "cause", None)
+                self._on_interrupted(e, call_id, step)
                 return None
             finally:
                 t_llm_end = time.time()
                 self.last_interrupted = interrupted
+                if not interrupted:
+                    self.last_interrupt_cause = None
             cut_off = not r.tool_calls and r.finish_reason == "length"
             self._add(Message("assistant", r.text or (LENGTH_CUTOFF_REPLY if cut_off else ""), r.tool_calls,
                               reasoning=r.reasoning or None, reasoning_details=r.reasoning_details or None), call_id)

@@ -91,7 +91,8 @@ still unwinding after harbor's cancel) are dropped.
 | `error` | null; `cancelled` (the episode stopped during the call); `interrupted` (`interactive.interrupt`: a user message aborted the orchestrator's call; not a failure); else `<ErrorClass>: <message>` (`ProviderError`, `BillingError`, `ContextLengthError`, ...) |
 | `n_chunks` | stream chunks carrying content, reasoning or a tool call (Sail: about 16 tokens each); null for a failed call |
 | `tokens_estimated` | the token counts are estimates: an interrupted call whose stream ended before the provider's usage chunk (docs/DESIGN.md, *Interrupts*); false otherwise |
-| `partial_text_chars`, `partial_reasoning_chars`, `prompt_chars` | interrupted calls only: the characters of text and reasoning streamed before the abort (dropped from the conversation), and of the request (the prompt estimate's basis) |
+| `partial_text_chars`, `partial_reasoning_chars`, `prompt_chars` | interrupted calls only: the characters of text and reasoning streamed before the abort (dropped from the conversation after a message interrupt; kept after a timer interrupt, see `timers.jsonl`'s `kept_chars`), and of the request (the prompt estimate's basis) |
+| `interrupt_cause` | interrupted calls only: `message` (`interactive.interrupt`) or `timer` (a response timer fired: docs/DESIGN.md, *Response timers*); absent in records written before it existed |
 
 ### `tools.jsonl`: one tool call
 
@@ -120,7 +121,7 @@ still unwinding after harbor's cancel) are dropped.
 | `tool_names` | tools the reply asked for, in order |
 | `group_ids` | spawn groups started in this step |
 | `finished` | `finish` was called |
-| `interrupted` | the step's LLM call was interrupted (`interactive.interrupt`): no reply, no tools; the next step delivers the message and calls again |
+| `interrupted` | the step's LLM call was interrupted (`interactive.interrupt`, or a response timer): no reply, no tools; the next step delivers the message (or "Respond now.") and calls again |
 
 ### `spawns.jsonl`: one `spawn_subagents` call
 
@@ -251,6 +252,23 @@ privately (docs/DESIGN.md, *Workspace snapshots*).
 workspace at that moment, byte for byte what the collect hook would have
 written then (an empty file for snapshot 0 of an untouched workspace).
 
+### `timers.jsonl`: one response timer (interactive episodes with timers)
+
+Empty without response timers (docs/DESIGN.md, *Response timers*). One line
+per timer, written when it ends.
+
+| Field | Meaning |
+|---|---|
+| `timer_id` | `timer-1`, `timer-2`, ... in the order set |
+| `source` | `user` (a requested reply time) or `self` (the model's own timer) |
+| `msg_id` | the message the timer is about (what its delivery names); null for none |
+| `cancel_on` | message ids a `reply` to which cancels it (by default `[msg_id]`) |
+| `t_set`, `delay_sec`, `t_fire` | when it started (possibly before it was set: a user timer starts when its message is sent), its length, and when it fires (`t_set` + `delay_sec`) |
+| `outcome` | `delivered` ("Respond now." reached the orchestrator), `cancelled` (a reply first), `replaced` (a newer timer of the same source and message) or `session_ended` (still pending at the end, fired or not) |
+| `t_end` | when it was delivered, cancelled or replaced, or the session ended |
+| `step` | the orchestrator step whose LLM call saw "Respond now." first; null unless delivered |
+| `call_id`, `kept_chars` | the LLM call it interrupted and the characters of its partial reply kept as an assistant turn (0 when nothing had streamed); null when it fired outside a call or during a tool call |
+
 ### `answers.json`: verdicts on the answers (`subagents-bench grade-answers`)
 
 Written after the run, for trials with questions; absent until then.
@@ -336,7 +354,7 @@ computed from the records, so they equal the JSONL sums.
 | `n_calls` | LLM calls, failed ones included |
 | `n_provider_errors` | calls whose error is a `ProviderError` |
 | `n_stream_repairs` | sum of the calls' `stream_repairs` |
-| `n_interrupts` | calls with error `interrupted` (`interactive.interrupt`; 0 otherwise) |
+| `n_interrupts` | calls with error `interrupted` (`interactive.interrupt` or a response timer; 0 otherwise) |
 | `cancel_kill` | after harbor's cancel: `{ok, n_killed, error}` of killing the agent's leftover commands; else null |
 | `reward`, `resolved` | null (the verifier's reward is in harbor's `result.json`) |
 
@@ -348,6 +366,7 @@ Interactive episodes add:
 | `hint_order_seed` | the seed of the subtasks' order: `order_seed` + round - 1 with `vary_order_by_round` (harbor runs) |
 | `n_hints`, `n_hints_delivered` | bug hints scheduled, and delivered before the session ended (questions and status checks not counted) |
 | `n_questions`, `n_replies` | questions scheduled (inbox records of kind `question`), and `reply` calls written |
+| `n_timers`, `n_timers_delivered`, `n_timer_interrupts` | response timers (`timers.jsonl` records), those delivered, and LLM calls a timer interrupted (`interrupt_cause` `timer`); absent in episodes written before they existed |
 | `n_elided_results` | older tool outputs, subagent reports and reasoning replaced or dropped to stay within `max_context_chars` |
 | `end_kill` | `{ok, n_killed, error}` of killing the commands left running when the session ended (harbor runs only) |
 

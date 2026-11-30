@@ -420,6 +420,51 @@ its abort: a hint's `busy_at_arrival` is `llm`, `blocked_sec` is what was
 left of the call, about 0 to 5 s. `orch_llm_median_sec` counts only
 completed calls.
 
+**Response timers.** A response timer puts the orchestrator under a time
+limit: when it fires, the orchestrator's LLM call in progress is stopped and
+the next step sends **"Respond now."** A timer comes from the user (`source:
+user`, a requested reply time, usually about one message) or from the model
+itself (`source: self`). `subagents_bench/timers.py` keeps the session's
+timers. `InteractiveOrchestrator(..., timers=True)` installs them, and
+`start_timer(source, delay_sec, msg_id, cancel_on, t_set)` sets one. A timer
+can start in the future (`t_set`): a user timer starts when its message is
+sent, not when it is delivered. A new timer with the same source and message
+replaces the pending one (outcome `replaced`).
+
+Timers use the interrupt path described above (`CallCancel`, checked every
+0.2 s). The rule (`_interrupt_rule`) stops the call once a timer has fired,
+unless the reply is already streaming a tool call: the reasoning is over and
+the model is acting, often with the `reply` the timer asks for. There is no
+`interrupt_min_sec` and no `interrupt_max_in_row`, because each timer fires
+once and cannot cause a loop. A timer interrupt does not count toward the
+message-interrupt streak. With `interactive.interrupt`, the message rule
+still applies alongside.
+
+Unlike a message interrupt, a timer interrupt **keeps the partial reply**.
+What the call streamed (reasoning, then text) becomes an assistant turn of
+visible text ending in `[interrupted]`, at most `tools.max_output_chars`
+(head and tail). It is recorded in the transcript with the interrupted
+call's id. It is visible text, not `reasoning_content`, for two reasons:
+chat templates (Qwen3, DeepSeek-R1 on vLLM) drop the reasoning of turns
+before the newest user message, and hosted Claude and GPT reject partial
+thinking without its signature. A call stopped before any chunk adds no
+turn. The next step delivers every fired timer with what else is due:
+`[m:ss elapsed] Message from the user (re #3):\nRespond now.` for a user
+timer, and `[m:ss elapsed] Your timer (set at m:ss) went off:\nRespond now.`
+for the model's own (`Your timer for #3 ...` when it names a message).
+
+A timer that fires during a tool waits for the tool to end, like any
+message. A `wait` returns when a timer fires. With `end_when_idle`, a
+session stays open while a timer is pending. A `reply` to a message in a
+timer's `cancel_on` (by default its `msg_id`) cancels it (outcome
+`cancelled`), once the timer has started and if it has not been delivered;
+a timer that fired during the call that replied is cancelled too. Timers
+still pending at the end are recorded as `session_ended`. Each timer writes
+one `timers.jsonl` record when it ends. The interrupted call's
+`calls.jsonl` record carries `interrupt_cause: timer` (a message interrupt:
+`message`). `episode.json` counts `n_timers`, `n_timers_delivered` and
+`n_timer_interrupts`.
+
 **Background subagents.** With `subagent.spawn_mode: background` (parallel
 strategy only), `spawn_subagents` starts each granted instruction on a pool
 of `max_concurrent` threads and returns at once, naming the subagents;

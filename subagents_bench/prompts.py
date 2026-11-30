@@ -9,6 +9,7 @@ model instances"), so the same-model control reads the same text, and the defaul
 from __future__ import annotations
 
 from .config import ExperimentConfig
+from .tools import truncate
 
 ORCHESTRATOR = """\
 You are an autonomous agent solving a task inside a Linux container. The task is in the \
@@ -352,11 +353,34 @@ STATUS_REQUEST = ("Status check #{id}: how long until each of your bug requests 
 USER_EVENT = "[{at} elapsed] Message from the user:\n{text}"
 REPORT_EVENT = "[{at} elapsed] Report from subagent {agent} ({status}, {steps} steps) on: {instruction}\n{report}"
 WAIT_RESULT = "[waited {sec:.0f}s]"
+# Response timers (docs/DESIGN.md, *Response timers*)
+RESPOND_NOW = "Respond now."
+USER_TIMER_EVENT = "[{at} elapsed] Message from the user{about}:\n{text}"
+SELF_TIMER_EVENT = "[{at} elapsed] Your timer{about} (set at {set_at}) went off:\n{text}"
+INTERRUPTED_TURN = "{body}\n\n[interrupted]"
 
 
 def clock(sec: float) -> str:
     sec = max(0, int(sec))
     return f"{sec // 60}:{sec % 60:02d}"
+
+
+def timer_event(source: str, at: float, set_at: float, msg_id: int | None) -> str:
+    """A fired timer's message: from the user (re the message it is about) or the model's own timer."""
+    if source == "user":
+        return USER_TIMER_EVENT.format(at=clock(at), about=f" (re #{msg_id})" if msg_id is not None else "",
+                                       text=RESPOND_NOW)
+    return SELF_TIMER_EVENT.format(at=clock(at), about=f" for #{msg_id}" if msg_id is not None else "",
+                                   set_at=clock(set_at), text=RESPOND_NOW)
+
+
+def partial_turn(reasoning: str, text: str, cap: int) -> str | None:
+    """A timer-interrupted call's assistant turn: what it streamed (reasoning, then text) as visible text,
+    within ``cap`` characters (head and tail); None if nothing streamed. Visible text, not
+    reasoning_content: chat templates drop the reasoning of turns before the newest user message, and
+    hosted models reject unsigned partial thinking."""
+    body = "\n\n".join(x.strip() for x in (reasoning, text) if x.strip())
+    return INTERRUPTED_TURN.format(body=truncate(body, cap)) if body else None
 
 
 def interactive_prompt(cfg: ExperimentConfig, workdir: str) -> str:

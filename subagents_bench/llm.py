@@ -116,11 +116,13 @@ class CallInterrupted(Exception):
 class CallCancel:
     """Lets another thread abort one streaming call: :meth:`cancel` makes the call stop reading at
     its next SSE line, close the HTTP stream and raise :class:`CallInterrupted` (also from a retry's
-    backoff). ``acc`` is the attempt's partial reply, read by the recorder for the aborted call."""
+    backoff). ``acc`` is the attempt's partial reply, read by the recorder for the aborted call;
+    ``cause`` is what stopped it (``message`` or ``timer``: docs/DESIGN.md, *Response timers*)."""
 
     def __init__(self) -> None:
         self.t_start = time.time()
         self.acc: _Accumulator | None = None
+        self.cause: str | None = None
         self.n_attempts = 0
         self.backoff_sec = 0.0
         self.t_first: float | None = None
@@ -140,6 +142,16 @@ class CallCancel:
         """The reply has started a tool call (its reasoning is over)."""
         acc = self.acc
         return acc is not None and any(s.name or s.args for s in list(acc.slots.values()))
+
+    def streamed(self) -> tuple[str, str]:
+        """(reasoning, text) the aborted attempt streamed. Reasoning that came only as reasoning_details
+        (Prime's gateway models) is their text or summary."""
+        acc = self.acc
+        if acc is None:
+            return "", ""
+        reasoning = "".join(list(acc.reasoning)) or "".join(
+            d.get("text") or d.get("summary") or "" for d in list(acc.details.values()))
+        return reasoning, "".join(list(acc.text))
 
     def partial(self) -> dict[str, Any]:
         """What the aborted attempt streamed: data chunks (Sail: about 16 tokens each), characters, usage."""
