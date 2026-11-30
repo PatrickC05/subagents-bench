@@ -40,7 +40,7 @@ from .config import ConfigError, ExperimentConfig, ModelConfig, from_dict
 from .hints import (ANSWERS_VERSION, GENERATED, HINTS_DIR_ENV, HintError, fetch_source, generate_questions, generate_reports,
                     grade_replies, load_questions, load_reports, load_subtasks, n_slots, schedule, write_questions,
                     write_reports)
-from .llm import PROVIDERS, BillingError, ChatClient, Message, ProviderError
+from .llm import OPTIONAL_KEY, PROVIDERS, BillingError, ChatClient, Message, ProviderError
 from .records import git_commit
 
 AGENT = "subagents_bench.harness.harbor_agent:OrchestratorAgent"
@@ -873,7 +873,7 @@ def _preflight(spec: Spec, oracle: bool) -> int:
     harbor = harbor_bin()
     check("harbor", harbor is not None, f"{harbor} {_output([harbor, '--version'])}" if harbor
           else "not found: run scripts/setup.sh")
-    for provider in sorted({m.provider for m in sweep_models(spec)}):
+    for provider in sorted({m.provider for m in sweep_models(spec)} - OPTIONAL_KEY):  # vllm: the request checks it
         var = PROVIDERS[provider][1]
         check(var, bool(os.environ.get(var)), "set" if os.environ.get(var) else "missing: add it to .env")
     if spec.dataset_path is not None:  # a registry dataset is resolved by harbor itself

@@ -433,3 +433,40 @@ def test_effort_and_cache_breakpoints():
     assert history[2].tool_results[1].content == "b.txt"  # the history itself is unchanged
     c.complete("SYS", [*history, Message("assistant", "")], [])  # an empty text cannot carry a breakpoint
     assert json.loads(server.requests[1].content)["messages"][-1]["content"] == ""
+
+
+# --- a local vLLM server (provider vllm) ------------------------------------------------------------
+
+
+def test_vllm_url_from_config_or_env_and_optional_key(monkeypatch):
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    server = Server(ok(), ok(), ok())
+    client(server, provider="vllm", model="Qwen/Qwen3-32B").complete("sys", USER, [])
+    req = server.requests[0]
+    assert str(req.url) == "http://localhost:8000/v1/chat/completions"
+    assert "authorization" not in req.headers and "x-sail-completion-window" not in req.headers
+    monkeypatch.setenv("VLLM_BASE_URL", "http://gpu-node:8001/v1/")
+    monkeypatch.setenv("VLLM_API_KEY", "local-key")
+    client(server, provider="vllm", model="Qwen/Qwen3-32B").complete("sys", USER, [])
+    assert str(server.requests[1].url) == "http://gpu-node:8001/v1/chat/completions"
+    assert server.requests[1].headers["authorization"] == "Bearer local-key"
+    client(server, provider="vllm", model="m", base_url="http://other:9/v1").complete("sys", USER, [])
+    assert str(server.requests[2].url) == "http://other:9/v1/chat/completions"  # the config wins over the env
+
+
+def test_prime_and_sail_still_need_their_key(monkeypatch):
+    monkeypatch.delenv("PRIME_API_KEY")
+    with pytest.raises(ProviderError, match="PRIME_API_KEY is not set"):
+        client(Server(), provider="prime").complete("sys", USER, [])
+
+
+def test_base_url_only_with_vllm():
+    from subagents_bench.config import ConfigError, from_dict
+
+    with pytest.raises(ConfigError, match=r"orchestrator.base_url: only provider vllm takes a base_url"):
+        from_dict({"name": "c", "orchestrator": {"model": "m", "provider": "prime", "base_url": "http://x/v1"}})
+    with pytest.raises(ConfigError, match=r"orchestrator.base_url: expected null or a URL"):
+        from_dict({"name": "c", "orchestrator": {"model": "m", "provider": "vllm", "base_url": 5}})
+    cfg = from_dict({"name": "c", "orchestrator": {"model": "m", "provider": "vllm", "base_url": "http://x:1/v1"}})
+    assert (cfg.orchestrator.provider, cfg.orchestrator.base_url) == ("vllm", "http://x:1/v1")

@@ -1,5 +1,5 @@
-"""Chat-completions client for Prime Inference and Sail (OpenAI-compatible, streamed SSE) and the
-message types."""
+"""Chat-completions client for Prime Inference, Sail and a local vLLM server (OpenAI-compatible,
+streamed SSE) and the message types."""
 
 from __future__ import annotations
 
@@ -17,11 +17,14 @@ import httpx
 from .config import ModelConfig
 
 # provider -> (chat-completions URL, API key variable). Prime Inference's optional PRIME_TEAM_ID bills a
-# team (X-Prime-Team-ID) instead of the key owner's account.
+# team (X-Prime-Team-ID) instead of the key owner's account. vllm is a local `vllm serve`: its URL is the
+# model config's base_url, else $VLLM_BASE_URL, else localhost:8000, and its key (--api-key) is optional.
 PROVIDERS = {
     "prime": ("https://api.pinference.ai/api/v1/chat/completions", "PRIME_API_KEY"),
     "sail": ("https://api.sailresearch.com/v1/chat/completions", "SAIL_API_KEY"),
+    "vllm": ("http://localhost:8000/v1/chat/completions", "VLLM_API_KEY"),
 }
+OPTIONAL_KEY = frozenset({"vllm"})  # providers that work without an API key
 RETRYABLE_STATUS = frozenset({408, 409, 425, 429})
 BACKOFF_BASE_SEC = 2.0
 BACKOFF_MAX_SEC = 15.0
@@ -187,6 +190,12 @@ class _Retry(Exception):
 # prompt, and the model answers with one call; that call records ``one_call_retry``.
 ONE_CALL_NOTE = ("\n\n[Note: your previous reply to this request could not be delivered because it held more than "
                  "one tool call. Reply with exactly one tool call.]")
+
+
+def chat_url(cfg: ModelConfig) -> str:
+    """The chat-completions URL of ``cfg``'s provider (vllm: from base_url or $VLLM_BASE_URL)."""
+    base = (cfg.base_url or os.environ.get("VLLM_BASE_URL")) if cfg.provider == "vllm" else None
+    return f"{base.rstrip('/')}/chat/completions" if base else PROVIDERS[cfg.provider][0]
 
 
 def _classify(status: int, text: str) -> LLMError | None:
@@ -366,7 +375,7 @@ class ChatClient:
         rng: random.Random | None = None,
     ):
         self.cfg = cfg
-        self._url, self._key_var = PROVIDERS[cfg.provider]
+        self._url, self._key_var = chat_url(cfg), PROVIDERS[cfg.provider][1]
         self._http = httpx.Client(timeout=httpx.Timeout(cfg.request_timeout_sec), transport=transport)
         self._sleep = sleep
         self._rng = rng or random.Random()
@@ -457,9 +466,9 @@ class ChatClient:
         ``max_retries`` failed attempts that are not throttling).
         ``cancel`` (interactive interrupts) aborts it: CallInterrupted, never retried."""
         key = os.environ.get(self._key_var)
-        if not key:
+        if not key and self.cfg.provider not in OPTIONAL_KEY:
             raise ProviderError(f"{self._key_var} is not set", n_attempts=0)
-        headers = {"Authorization": f"Bearer {key}"}
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         if self.cfg.provider == "sail":
             headers["X-Sail-Completion-Window"] = self.cfg.completion_window or "balanced"
         elif os.environ.get("PRIME_TEAM_ID"):

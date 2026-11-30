@@ -709,6 +709,50 @@ The smoke,
   smoke recorded one token a chunk; the code now uses 16 tokens a chunk,
   which puts them at about $0.021.
 
+### Response timers: "Respond now."
+
+A response timer puts the agent under a time limit. When it fires, the
+orchestrator's LLM call in progress is stopped, what it had generated so far
+is kept as its turn (ending in `[interrupted]`), and the next message says
+**"Respond now."** A call that has already started a tool call is let
+through, and tools and subagents are never stopped (docs/DESIGN.md,
+*Response timers*). Two configurations set who starts the timer, and both
+can be on at once:
+
+| Config | Who | What happens |
+|---|---|---|
+| `interactive.respond_within_sec: N` (needs `replies`) | the user | every message ends with "Please reply within N seconds."; if it has no reply by `respond_now_lead_sec` (default 10) before then, "Respond now." (re that message) |
+| `interactive.self_timer: true` | the model | a `set_timer(seconds, to)` tool; when the timer goes off, "Respond now."; a reply to `to` cancels it |
+
+`configs/sweeps/swe_interactive_timer.yaml` runs final_levels' L2 sessions
+for background_hinted, manager_background and manager_owner, once with each
+configuration (6 jobs, 36 sessions). `swe_interactive_timer_smoke.yaml` is a
+4-minute smoke on click. Timers are recorded in `agent/timers.jsonl`, and
+interrupted calls carry `interrupt_cause` (docs/DATA.md).
+
+**On a local model.** `provider: vllm` points the bench at an OpenAI-compatible
+`vllm serve`. Nothing in vLLM needs patching: closing the stream makes vLLM
+abort the request. The server is the model config's `base_url`, else
+`$VLLM_BASE_URL`, else `http://localhost:8000/v1`. `VLLM_API_KEY` is needed only
+if the server was started with `--api-key`. The agent loops run on the
+launching machine, so it must reach the server, for example on the same
+cluster or through an SSH tunnel to a GPU node. The server needs tool calling
+and the model's reasoning parser. `configs/vllm/models/qwen3-32b.yaml` has an
+example:
+
+```bash
+vllm serve Qwen/Qwen3-32B --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3   # on the GPU node
+```
+
+```bash
+export VLLM_BASE_URL=http://<gpu-node>:8000/v1
+mkdir -p jobs/swe_interactive_timer/hints && cp data/questions/*.questions.json jobs/swe_interactive_timer/hints/
+scripts/run_experiment.sh configs/sweeps/swe_interactive_timer.yaml --model configs/vllm/models/qwen3-32b.yaml --jobs-at-once 6
+```
+
+`grade-answers` still judges the answers with the sweep's own model, which
+needs `SAIL_API_KEY`.
+
 ### Models: the same sweeps on Prime Inference
 
 The DeepSeek runs used Sail, which serves few of the models issue #23 compares;

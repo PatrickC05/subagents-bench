@@ -1143,3 +1143,40 @@ def test_prime_model_files_load_and_match_the_prices(model):
 def test_bad_model_configs(tmp_path, over, msg):
     with pytest.raises(ConfigError, match=msg):
         sweep.load_spec(make_spec(tmp_path, overrides={"orchestrator": over}))
+
+
+# --- response timers on a local model ------------------------------------------------------------
+
+
+def test_preflight_needs_no_key_for_a_local_vllm_model(fake, tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    model = tmp_path / "local.yaml"
+    model.write_text(yaml.safe_dump({"model": "Qwen/Qwen3-32B", "provider": "vllm"}))
+    s = sweep.load_spec(make_spec(tmp_path, conditions={"single": {"topology": "single"}}), model=model)
+    sweep.preflight(s)
+    out = capsys.readouterr().out
+    assert "VLLM_API_KEY" not in out and "[PASS] request Qwen/Qwen3-32B" in out
+
+
+def test_timer_sweeps_load():
+    timer = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_timer.yaml")
+    levels = sweep.load_spec(REPO / "configs/sweeps/final_levels.yaml")
+    settings = ("background_hinted", "manager_background", "manager_owner")
+    assert sorted(timer.configs) == sorted(f"{s}_{who}_timer" for s in settings for who in ("user", "self"))
+    assert timer.tasks == levels.tasks
+    for name, cfg in timer.configs.items():
+        i, twin = cfg.interactive, levels.configs[name.replace("_user_timer", "_questions").replace("_self_timer",
+                                                                                                    "_questions")]
+        assert (i.status_every, i.questions_per_interval, i.replies, i.require_eta, i.snapshots) == (2, 2, True, True, True)
+        assert (cfg.subagent, cfg.tools) == (twin.subagent, twin.tools)  # only the timer differs from its twin
+        assert i.respond_now_lead_sec == 10
+        if name.endswith("_user_timer"):
+            assert (i.respond_within_sec, i.self_timer) == (60, False)
+        else:
+            assert (i.respond_within_sec, i.self_timer) == (None, True)
+    smoke = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_timer_smoke.yaml")
+    assert sorted(smoke.configs) == ["background_hinted_self_timer", "background_hinted_user_timer"]
+    local = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_timer.yaml",
+                            model=REPO / "configs/vllm/models/qwen3-32b.yaml")
+    assert local.name == "swe_interactive_timer-qwen3-32b"
+    assert {(c.orchestrator.provider, c.subagent_model.model) for c in local.configs.values()} == {("vllm", "Qwen/Qwen3-32B")}

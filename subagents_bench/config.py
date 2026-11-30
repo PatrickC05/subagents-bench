@@ -19,7 +19,7 @@ HINT_DETAILS = ("files", "tests", "report", "symptom")
 SESSION_SCOPES = ("reported", "all")
 CHANGE_KINDS = ("cancel", "undo")  # interactive.change_of_plan
 TOOL_NAMES = ("bash", "edit_file", "read_file", "list_dir", "search")
-PROVIDERS = ("prime", "sail")  # subagents_bench.llm.PROVIDERS
+PROVIDERS = ("prime", "sail", "vllm")  # subagents_bench.llm.PROVIDERS
 
 
 class ConfigError(ValueError):
@@ -28,10 +28,12 @@ class ConfigError(ValueError):
 
 @dataclass
 class ModelConfig:
-    """A model on Prime Inference or Sail. Prices (USD per 1M tokens) only feed harbor's AgentContext cost."""
+    """A model on Prime Inference, Sail or a local vLLM server. Prices (USD per 1M tokens) only feed harbor's
+    AgentContext cost."""
 
     model: str
-    provider: str = "prime"  # prime (PRIME_API_KEY) | sail (SAIL_API_KEY)
+    provider: str = "prime"  # prime (PRIME_API_KEY) | sail (SAIL_API_KEY) | vllm (a local server; VLLM_API_KEY optional)
+    base_url: str | None = None  # vllm: the server's OpenAI base URL (.../v1); None: $VLLM_BASE_URL, else localhost:8000
     completion_window: str | None = None  # Sail's tier (X-Sail-Completion-Window; None: balanced)
     temperature: float = 0.7
     max_output_tokens: int = 4096
@@ -242,6 +244,11 @@ def _check_model(where: str, m: ModelConfig) -> None:
         raise ConfigError(f"{where}.reasoning_effort: expected null or a level like medium, got {m.reasoning_effort!r}")
     if not isinstance(m.cache_control, bool):
         raise ConfigError(f"{where}.cache_control: expected true or false, got {m.cache_control!r}")
+    if m.base_url is not None:
+        if not (isinstance(m.base_url, str) and m.base_url.strip()):
+            raise ConfigError(f"{where}.base_url: expected null or a URL like http://localhost:8000/v1, got {m.base_url!r}")
+        if m.provider != "vllm":
+            raise ConfigError(f"{where}.base_url: only provider vllm takes a base_url (got provider {m.provider!r})")
 
 
 def _check_interactive(cfg: ExperimentConfig) -> None:
