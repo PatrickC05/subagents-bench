@@ -469,6 +469,24 @@ one `timers.jsonl` record when it ends. The interrupted call's
 that passed, whether delivered or not), `n_timers_delivered` and
 `n_timer_interrupts`.
 
+Two configurations decide who sets the timers, and both can be on at once.
+`interactive.respond_within_sec` (needs `replies`) is the **user's** timer.
+Every message with an id ends with "Please reply within N seconds.", and the
+system prompt's *Replying to the user* section explains what happens if no
+reply comes. At the session's start each message gets a timer that starts
+when the message is sent and fires `respond_now_lead_sec` (default 10 s)
+before the requested time. Both numbers are hyperparameters. A reply to the
+message cancels its timer. A status check's timer is also cancelled by a
+reply to any bug it lists, since it asks for replies to the bugs' own ids.
+The cancel rule only applies to a timer that has started, so a reply sent
+before the check does not cancel it. `interactive.self_timer` gives the
+orchestrator the **model's own** timer, `set_timer(seconds, to)`: it fires
+exactly when asked, with no lead, and is capped at what is left of the
+session. With `to`, a reply to that message cancels it. A new `set_timer`
+for the same message, or for none, replaces the earlier one. Its result
+says when the timer goes off. Bad arguments are refused with an error, and
+no timer is set.
+
 **Background subagents.** With `subagent.spawn_mode: background` (parallel
 strategy only), `spawn_subagents` starts each granted instruction on a pool
 of `max_concurrent` threads and returns at once, naming the subagents;

@@ -28,16 +28,18 @@ messages take back an earlier bug (their inbox records name it: ``target_msg_id`
 With ``interactive.snapshots``, a :class:`~subagents_bench.snapshots.Snapshotter` records the
 workspace's diff against ``baseline`` in the background from the session's start until it ends.
 
-With response timers (``timers``; docs/DESIGN.md, *Response timers*), a timer that fires stops the
-orchestrator's LLM call in progress unless it is streaming a tool call; the partial reply is kept as an
-assistant turn and the next step delivers "Respond now.". A ``reply`` cancels the timers about its
-message; ``wait`` wakes when a timer fires, and an idle session stays open while one is pending.
+With response timers (docs/DESIGN.md, *Response timers*), a timer that fires stops the orchestrator's
+LLM call in progress unless it is streaming a tool call; the partial reply is kept as an assistant turn
+and the next step delivers "Respond now.". A ``reply`` cancels the timers about its message; ``wait``
+wakes when a timer fires, and an idle session stays open while one is pending. The user sets them with
+``interactive.respond_within_sec`` (one per message), the model with ``set_timer`` (``self_timer``).
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import json
+import re
 import threading
 import time
 import traceback
@@ -91,6 +93,16 @@ STOP_SPEC = ToolSpec(
                                                     "description": "Ids of running subagents (sub-3)."}},
      "required": ["agent_ids"]},
 )
+SET_TIMER_SPEC = ToolSpec(
+    "set_timer",
+    "Set a timer for yourself. When it goes off, whatever you are generating is stopped (what you have generated so "
+    "far is kept) and you get the message \"Respond now.\". With `to`, a reply to that message cancels the timer. A "
+    "new timer for the same message (or for none) replaces the earlier one.",
+    {"type": "object", "properties": {
+        "seconds": {"type": "number", "description": "Seconds from now until it goes off."},
+        "to": {"type": "integer", "description": "The id of the user's message it is about (optional)."}},
+     "required": ["seconds"]},
+)
 # interactive.bundle > 1: a reply can be about one bug of a message that lists several
 REPLY_ITEM = {"type": "integer", "description": "For a message that lists several bugs: the number of the bug this "
                                                 "reply is about (omit: every bug of the message)."}
@@ -108,7 +120,7 @@ ELIDE_TO = 0.75  # elide down to this fraction of max_context_chars, so the prom
 
 class InteractiveOrchestrator(Orchestrator):
     def __init__(self, config: ExperimentConfig, env: Any, rec: EpisodeRecorder, workdir: str, hints: list[Hint],
-                 client_factory: Callable[[Any], Any] = ChatClient, timers: bool = False):
+                 client_factory: Callable[[Any], Any] = ChatClient, timers: bool | None = None):
         super().__init__(config, env, rec, workdir, client_factory)
         self.icfg = config.interactive
         self.hints = hints
@@ -119,7 +131,7 @@ class InteractiveOrchestrator(Orchestrator):
             specs = [BACKGROUND_SPAWN_SPEC if s.name == "spawn_subagents" else s for s in specs]
         reply = BUNDLE_REPLY_SPEC if self.icfg.bundle > 1 else REPLY_SPEC
         self.specs = specs + ([STOP_SPEC] if self.background and config.subagent.stop_tool else []) + [WAIT_SPEC] + \
-            ([reply] if self.icfg.replies else [])
+            ([reply] if self.icfg.replies else []) + ([SET_TIMER_SPEC] if self.icfg.self_timer else [])
         self.sent: dict[int, Hint] = {}  # delivered messages by id, for `reply`
         self.answered: set[int] = set()  # ids replied to
         self.system = interactive_prompt(config, workdir)
@@ -136,6 +148,8 @@ class InteractiveOrchestrator(Orchestrator):
         self.partial_turns: list[Message] = []  # assistant turns kept from timer interrupts, for elision
         self.snapshotter: Snapshotter | None = None
         self.in_row = 0  # calls in a row interrupted by a message
+        if timers is None:  # from the config: the user's timers, the model's own, or both
+            timers = self.icfg.respond_within_sec is not None or self.icfg.self_timer
         self.timers = Timers(rec, self.cv) if timers else None
         self._interrupt = self._interrupt_rule if self.timers is not None else \
             self._interrupt_due if self.icfg.interrupt else None
@@ -160,6 +174,7 @@ class InteractiveOrchestrator(Orchestrator):
                 self.snapshotter = Snapshotter(self.env, self.rec, self.workdir, self.icfg.snapshot_every_sec)
                 self.snapshotter.start()
             timer.start()
+            self._start_user_timers()
             self.rec.transcript(self.who, Message("system", self.system))
             template = REPORTED_SCOPE if self.icfg.scope == "reported" else FIRST_HINT
             note = f"\n\n{self.icfg.session_note.strip()}" if self.icfg.session_note else ""
@@ -167,7 +182,8 @@ class InteractiveOrchestrator(Orchestrator):
                 h = self.hints[0]
                 first = template.format(instruction=instruction, note=note,
                                         request=request_text(h.kind, h.msg_id, h.text, h.urgent, first=True,
-                                                             n_items=max(1, len(h.items))))
+                                                             n_items=max(1, len(h.items)),
+                                                             within=self.icfg.respond_within_sec))
                 self._hint_record(h, self.t0, 1)
                 self.next_hint = 1
             else:
@@ -265,6 +281,37 @@ class InteractiveOrchestrator(Orchestrator):
             raise RuntimeError("this session has no response timers")
         return self.timers.start(source, delay_sec, msg_id=msg_id, cancel_on=cancel_on, t_set=t_set)
 
+    def _start_user_timers(self) -> None:
+        """``respond_within_sec``: a timer per message with an id, from when it is sent, firing
+        ``respond_now_lead_sec`` before the requested time. A reply to the message cancels it; a status
+        check's also by a reply to any bug it lists (it asks for replies to the bugs' own ids)."""
+        within = self.icfg.respond_within_sec
+        if within is None or self.timers is None:
+            return
+        for h in self.hints:
+            if h.msg_id is None:
+                continue
+            listed = {int(x) for x in re.findall(r"#(\d+)", h.text)} if h.kind == "status" else set()
+            self.timers.start("user", within - self.icfg.respond_now_lead_sec, msg_id=h.msg_id,
+                              cancel_on={h.msg_id, *listed}, t_set=self.t0 + h.t_offset)
+
+    def _set_timer(self, args: dict) -> ToolOutput:
+        """``set_timer(seconds, to)``: the model's own timer, capped at what is left of the session."""
+        now = time.time()
+        sec = timer_seconds(args.get("seconds"), max(0.0, self.t0 + self.icfg.wall_clock_sec - now))
+        if sec is None:
+            return ToolOutput("[error] `seconds` must be a number of seconds > 0; no timer was set", True)
+        to = None
+        if args.get("to") is not None:
+            to = _message_id(args.get("to"))
+            if to is None or to not in self.sent:
+                known = ", ".join(f"#{i}" for i in sorted(self.sent)) or "none yet"
+                return ToolOutput(f"[error] `to` must be the id of a message you received ({known}); no timer was set",
+                                  True)
+        t = self.start_timer("self", sec, msg_id=to)
+        about = f"; a reply to #{to} cancels it" if to is not None else ""
+        return ToolOutput(f"[timer set: it goes off in {sec:g} s, at {clock(t.t_fire - self.t0)} elapsed{about}]")
+
     def _timer_pending(self) -> bool:
         """A timer that can still reach the model: one firing before the session's deadline."""
         return self.timers is not None and self.timers.any_pending(before=self.t0 + self.icfg.wall_clock_sec)
@@ -329,7 +376,8 @@ class InteractiveOrchestrator(Orchestrator):
             self._hint_record(h, now, step)
             parts.append((t_ready, USER_EVENT.format(at=clock(t_ready - self.t0),
                                                      text=request_text(h.kind, h.msg_id, h.text, h.urgent,
-                                                                       n_items=max(1, len(h.items))))))
+                                                                       n_items=max(1, len(h.items)),
+                                                                       within=self.icfg.respond_within_sec))))
         cap = max(2000, self.cfg.tools.max_output_chars // max(len(done), 1))
         for d, r, t_end in done:
             self._report_record(d, r, t_end, now, step)
@@ -429,6 +477,8 @@ class InteractiveOrchestrator(Orchestrator):
     def _tool(self, tc: ToolCall, step: int, call_id: str, groups: list[str]) -> ToolOutput:
         if tc.name == "reply" and self.icfg.replies:
             return self.rec.tool(self.who, step, call_id, tc, lambda: self._reply(tc.arguments, step))
+        if tc.name == "set_timer" and self.icfg.self_timer:
+            return self.rec.tool(self.who, step, call_id, tc, lambda: self._set_timer(tc.arguments))
         if tc.name == "stop_subagents" and self.background and self.cfg.subagent.stop_tool:
             return self.rec.tool(self.who, step, call_id, tc, lambda: self._stop_subagents(tc.arguments))
         if tc.name != "wait":
@@ -631,6 +681,18 @@ def _flag(raw: Any) -> tuple[bool, bool]:
     if isinstance(raw, str) and raw.strip().lower() in ("true", "false", "yes", "no"):
         return raw.strip().lower() in ("true", "yes"), True
     return False, False
+
+
+def timer_seconds(raw: Any, cap: float) -> float | None:
+    """``set_timer``'s seconds: a number (or numeric string) > 0, capped at ``cap`` (what is left of the
+    session); None if unusable."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        t = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return min(t, cap) if t > 0 else None  # NaN is not > 0
 
 
 def wait_timeout(raw: Any, cap: float) -> float | None:

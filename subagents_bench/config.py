@@ -132,6 +132,14 @@ class InteractiveConfig:
     interrupt: bool = False
     interrupt_min_sec: float = 5.0
     interrupt_max_in_row: int = 3
+    # Response timers (docs/DESIGN.md, *Response timers*): when one fires, the orchestrator's LLM call in progress
+    # is stopped (its partial reply kept) and "Respond now." is sent. Who sets them:
+    # - the user (needs replies): every message asks for a reply within respond_within_sec of being sent; if none
+    #   came, "Respond now." fires respond_now_lead_sec before that time (a reply cancels it);
+    # - the model (self_timer): a `set_timer(seconds, to)` tool.
+    respond_within_sec: float | None = None
+    respond_now_lead_sec: float = 10.0
+    self_timer: bool = False
 
 
 @dataclass
@@ -272,7 +280,8 @@ def _check_interactive(cfg: ExperimentConfig) -> None:
     if not i.replies and (i.questions_per_interval or i.status_every or i.urgent_every):
         raise ConfigError("interactive: questions, status checks and urgent bugs come with message ids and `reply`: "
                           "set replies: true")
-    for name in ("end_when_idle", "vary_order_by_round", "replies", "require_eta", "snapshots", "interrupt"):
+    for name in ("end_when_idle", "vary_order_by_round", "replies", "require_eta", "snapshots", "interrupt",
+                 "self_timer"):
         if not isinstance(getattr(i, name), bool):
             raise ConfigError(f"interactive.{name}: expected true or false, got {getattr(i, name)!r}")
     v = i.interrupt_min_sec
@@ -281,6 +290,7 @@ def _check_interactive(cfg: ExperimentConfig) -> None:
     v = i.interrupt_max_in_row
     if isinstance(v, bool) or not isinstance(v, int) or v < 1:
         raise ConfigError(f"interactive.interrupt_max_in_row: expected an integer >= 1, got {v!r}")
+    _check_timers(i)
     if i.require_eta and not i.replies:
         raise ConfigError("interactive.require_eta: it is a rule for `reply` to a bug: set replies: true")
     _check_changes(i)
@@ -298,6 +308,21 @@ def _check_interactive(cfg: ExperimentConfig) -> None:
                                                and cfg.subagent.spawn_mode == "background"):
         raise ConfigError("subagent.availability_hint: it tells an interactive orchestrator to hand bugs to "
                           "background subagents, so it needs interactive, topology subagents and spawn_mode background")
+
+
+def _check_timers(i: InteractiveConfig) -> None:
+    """The user's response timer: a requested reply time, and how long before it "Respond now." fires."""
+    v = i.respond_within_sec
+    if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < math.inf):
+        raise ConfigError(f"interactive.respond_within_sec: expected null or a positive number, got {v!r}")
+    if v is not None and not i.replies:
+        raise ConfigError("interactive.respond_within_sec: the user's timer is about a message, which `reply` "
+                          "answers: set replies: true")
+    lead = i.respond_now_lead_sec
+    if isinstance(lead, bool) or not isinstance(lead, (int, float)) or \
+            not 0 <= lead < (v if v is not None else math.inf):
+        below = f" and below respond_within_sec ({v:g})" if v is not None else ""
+        raise ConfigError(f"interactive.respond_now_lead_sec: expected a number >= 0{below}, got {lead!r}")
 
 
 def _check_changes(i: InteractiveConfig) -> None:

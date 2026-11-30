@@ -263,6 +263,13 @@ and with `done: true` once it is fixed and checked.
 - A status check: reply to each open bug with an updated `eta_min`.
 - An urgent bug matters more than the earlier ones: fix it before them.
 """
+# Response timers, only when on (so every other condition's prompt stays as it was)
+RESPOND_WITHIN_REPLY = ("- Each message says how soon the user wants a reply. If you have not replied to it shortly "
+                        "before then, whatever you are writing or thinking is stopped (what you have so far is kept) "
+                        "and you get the message \"Respond now.\" about it.\n")
+SET_TIMER_LINE = ("- `set_timer`: set a timer for yourself; when it goes off, whatever you are writing or thinking is "
+                  "stopped (what you have so far is kept) and you get the message \"Respond now.\". With `to` (a "
+                  "message id), a reply to that message cancels it.")
 # interactive.change_of_plan: a bullet for the messages that take back a bug (only with them, so the
 # prompt of every other condition stays as it was)
 CHANGE_REPLY = ("- A request to forget or undo an earlier bug: do what it asks, and reply to its id with `done: "
@@ -353,6 +360,7 @@ STATUS_REQUEST = ("Status check #{id}: how long until each of your bug requests 
 USER_EVENT = "[{at} elapsed] Message from the user:\n{text}"
 REPORT_EVENT = "[{at} elapsed] Report from subagent {agent} ({status}, {steps} steps) on: {instruction}\n{report}"
 WAIT_RESULT = "[waited {sec:.0f}s]"
+RESPOND_WITHIN = "\n\nPlease reply within {sec:g} seconds."  # interactive.respond_within_sec
 # Response timers (docs/DESIGN.md, *Response timers*)
 RESPOND_NOW = "Respond now."
 USER_TIMER_EVENT = "[{at} elapsed] Message from the user{about}:\n{text}"
@@ -397,13 +405,16 @@ def interactive_prompt(cfg: ExperimentConfig, workdir: str) -> str:
     lines.append(WAIT_LINE.format(until=until))
     if i.replies:
         lines.append(REPLY_LINE)
+    if i.self_timer:
+        lines.append(SET_TIMER_LINE)
     if subagents and not {"bash", "edit_file"} & set(names):
         lines.append(MANAGER_NOTE + (" " + NO_READ_NOTE if not names else ""))
     text = INTERACTIVE.format(minutes=f"{i.wall_clock_sec / 60:g}", and_reports=" and subagent reports" if background else "",
                               running=" and the subagents running" if background else "", until=until,
                               tools="\n".join(lines), workdir=workdir)
     if i.replies:
-        text += REPLIES + (CHANGE_REPLY if i.change_of_plan else "") + (REPLIES_BUNDLE if i.bundle > 1 else "")
+        text += REPLIES + (CHANGE_REPLY if i.change_of_plan else "") + (REPLIES_BUNDLE if i.bundle > 1 else "") + \
+            (RESPOND_WITHIN_REPLY if i.respond_within_sec is not None else "")
     if not subagents:
         return text
     if background:
@@ -438,11 +449,17 @@ def interactive_note(elapsed: float, total: float, running: list[tuple[str, floa
 
 
 def request_text(kind: str, msg_id: int | None, text: str, urgent: bool = False, first: bool = False,
-                 n_items: int = 1) -> str:
+                 n_items: int = 1, within: float | None = None) -> str:
     """A scheduled user message as the agent reads it (after the elapsed-time header); a status
     check's ``text`` is the ids of the bugs sent before it (``#1, #2, #4``), a cancel's or undo's the
     id of the bug it takes back (``#4``); a bug message with ``n_items`` > 1 (``interactive.bundle``)
-    has their numbered list as ``text``."""
+    has their numbered list as ``text``. ``within`` (``respond_within_sec``): a message with an id
+    ends with the reply time the user asks for."""
+    body = _request_body(kind, msg_id, text, urgent, first, n_items)
+    return body + RESPOND_WITHIN.format(sec=within) if msg_id is not None and within is not None else body
+
+
+def _request_body(kind: str, msg_id: int | None, text: str, urgent: bool, first: bool, n_items: int) -> str:
     if msg_id is None:  # without interactive.replies: a bug, as before
         return f"Hint: {text}" if first else NEXT_HINT.format(hint=text)
     if kind == "question":
