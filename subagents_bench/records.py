@@ -242,7 +242,10 @@ class EpisodeRecorder:
             "one_call_retry": r.one_call_retry, "error": None, "n_chunks": r.n_chunks,
             "tokens_estimated": r.tokens_estimated,
             **({"n_segments": r.n_segments, "n_stamps": r.n_stamps, "segment_prompt_tokens": r.segment_prompt_tokens,
-                "stamp_pause_sec": r.stamp_pause_sec} if r.n_segments else {}),
+                "stamp_pause_sec": r.stamp_pause_sec, "n_dropped_tokens": r.n_dropped_tokens,
+                "reasoning_after_cuts": r.reasoning_after_cuts, "n_model_stamps": r.n_model_stamps,
+                "stamp_times": r.stamp_times}
+               if r.n_segments else {}),
         })
         if r.prompt_tokens and cancel is not None:
             with self._lock:
@@ -267,16 +270,21 @@ class EpisodeRecorder:
             last = self._last_prompt.get(who.agent_id)
             tok, chunks = self._chunk_tokens.get(who.agent_id, (0, 0))
         per_chunk = tok / chunks if chunks else TOKENS_PER_CHUNK
+        # the prompt and the output each from usage where it has them (a clocked call's reply counts its tokens as
+        # they stream; on Prime its prompt comes only with a finished segment), else estimated
         if usage.get("prompt_tokens"):
             prompt, cached = usage["prompt_tokens"], (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-            completion = usage.get("completion_tokens") or round(part["chunks"] * per_chunk)
-            reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
-            estimated = not usage.get("completion_tokens")
         else:
             prompt = round(chars * last[1] / last[0]) if last else round(chars / CHARS_PER_TOKEN)
             cached = min(last[1], prompt) if last else 0
-            completion, estimated = round(part["chunks"] * per_chunk), True
-            reasoning = round(part["reasoning_chunks"] * per_chunk)
+        if usage.get("completion_tokens"):
+            completion = usage["completion_tokens"]
+            reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        else:
+            completion = round(part["chunks"] * per_chunk)
+            reasoning = ((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") if usage.get("prompt_tokens")
+                         else round(part["reasoning_chunks"] * per_chunk))
+        estimated = not (usage.get("prompt_tokens") and usage.get("completion_tokens"))
         return {
             "t_first_chunk": cancel.t_first, "prompt_tokens": prompt, "cached_tokens": cached,
             "completion_tokens": completion, "reasoning_tokens": reasoning, "finish_reason": "interrupted",

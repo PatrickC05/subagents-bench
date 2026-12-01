@@ -37,7 +37,7 @@ from typing import IO, Any, Callable
 import yaml
 
 from .config import ConfigError, ExperimentConfig, ModelConfig, cot_clock_problems, from_dict
-from .cot_clock import CotClock
+from .cot_clock import CotClock, prompt_parity
 from .hints import (ANSWERS_VERSION, GENERATED, HINTS_DIR_ENV, HintError, fetch_source, generate_questions, generate_reports,
                     grade_replies, load_questions, load_reports, load_subtasks, n_slots, schedule, write_questions,
                     write_reports)
@@ -211,8 +211,8 @@ def check_interactive(spec: Spec) -> list[str]:
     """Problems that would fail or cut short an interactive condition's trials: a task without
     SWE-sweep subtasks or (``report``) without a generated report per scheduled subtask, a
     harbor agent timeout (the task's ``[agent] timeout_sec`` x the multiplier) that would cancel
-    the session before its own deadline, and the clock in the reasoning without a vllm
-    orchestrator (``cot_clock_problems``)."""
+    the session before its own deadline, and the clock in the reasoning without an orchestrator
+    served through raw completions (``cot_clock_problems``)."""
     conds = interactive(spec)
     if not conds:
         return []
@@ -554,17 +554,20 @@ def sweep_models(spec: Spec) -> list[ModelConfig]:
 
 
 def clock_models(spec: Spec) -> list[ModelConfig]:
-    """The vllm orchestrators of the conditions with the clock in the reasoning (``interactive.cot_clock``)."""
-    out: dict[tuple[str, str], ModelConfig] = {}
+    """The orchestrators of the conditions with the clock in the reasoning (``interactive.cot_clock``) that can run
+    it: vllm, or prime with a ``chat_format``."""
+    out: dict[tuple[str, str, str], ModelConfig] = {}
     for cfg in interactive(spec).values():
-        if cfg.interactive.cot_clock is not None and cfg.orchestrator.provider == "vllm":
-            out.setdefault((cfg.orchestrator.model, cfg.orchestrator.base_url or ""), cfg.orchestrator)
+        o = cfg.orchestrator
+        if cfg.interactive.cot_clock is not None and (o.provider == "vllm" or o.chat_format is not None):
+            out.setdefault((o.provider, o.model, o.base_url or ""), o)
     return list(out.values())
 
 
 def ping(m: ModelConfig, clocked: bool = False) -> str | None:
     """One tiny request (1 retry, 60 s stall limit, 30 s retry budget); the error, or None. ``clocked``: through
-    the clock in the reasoning (vLLM's /tokenize with a tool, /detokenize and /v1/completions, a stamp a second)."""
+    the clock in the reasoning (raw completions with a tool and a stamp a second: vLLM's /tokenize, /detokenize
+    and /v1/completions, or Prime's /completions with the prompt rendered by the model's chat_format)."""
     client = ChatClient(dataclasses.replace(m, max_output_tokens=256, max_retries=1, request_timeout_sec=60.0,
                                             retry_budget_sec=30.0))
     kw = {"clock": CotClock(stamp=lambda t: "[0:00 elapsed]", every_sec=1.0)} if clocked else {}
@@ -581,6 +584,17 @@ def ping(m: ModelConfig, clocked: bool = False) -> str | None:
     finally:
         client.close()
     return None
+
+
+def parity(m: ModelConfig) -> str | None:
+    """cot_clock.prompt_parity for ``m``: the error, or None."""
+    client = ChatClient(dataclasses.replace(m, request_timeout_sec=60.0))
+    try:
+        return prompt_parity(client)
+    except Exception as e:
+        return f"{type(e).__name__}: {str(e)[:300]}"
+    finally:
+        client.close()
 
 
 def probe(models: list[ModelConfig]) -> list[str]:
@@ -913,6 +927,10 @@ def _preflight(spec: Spec, oracle: bool) -> int:
         err = ping(m, clocked=True)
         check(f"request {m.model} with the clock in the reasoning", err is None,
               err or f"answered in {time.time() - t0:.1f}s")
+        if m.chat_format is not None:  # the clock renders the prompt itself: it must be the twins' prompt
+            err = parity(m)
+            check(f"prompt of {m.model} rendered as {m.chat_format}", err is None,
+                  err or "the chat endpoint counts the same prompt tokens")
     if oracle and all(results):
         job_dir = spec.jobs_dir / "_oracle"
         if job_state(job_dir)[0] == "complete" and not _unsolved(spec, job_dir):

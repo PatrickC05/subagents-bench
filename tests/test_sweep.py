@@ -39,6 +39,7 @@ class Fake:
         self.failing: dict[str, str] = {}  # model -> error the probe reports
         self.pinged: list[str] = []
         self.pinged_clocked: list[str] = []  # ping(m, clocked=True): through the clock in the reasoning
+        self.paritied: list[str] = []  # parity(m): a model whose prompt the clock renders (chat_format)
         self.set()
 
     def set(self, **modes: str) -> None:
@@ -58,6 +59,10 @@ class Fake:
             n += 1 if start else -1
             most = max(most, n)
         return most
+
+    def parity(self, m) -> str | None:
+        self.paritied.append(m.model)
+        return None
 
     def ping(self, m, clocked: bool = False) -> str | None:
         (self.pinged_clocked if clocked else self.pinged).append(m.model)
@@ -79,6 +84,7 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_HARBOR_TIMES", str(f.times))
     monkeypatch.setattr(sweep, "POLL_SEC", 0.05)
     monkeypatch.setattr(sweep, "ping", f.ping)
+    monkeypatch.setattr(sweep, "parity", f.parity)
     monkeypatch.setattr(sweep, "harbor_bin", lambda: str(bin_dir / "harbor"))  # never the venv's real harbor
     return f
 
@@ -1159,29 +1165,41 @@ def test_preflight_needs_no_key_for_a_local_vllm_model(fake, tmp_path, monkeypat
     assert "VLLM_API_KEY" not in out and "[PASS] request Qwen/Qwen3-32B" in out
 
 
-def test_a_sweep_with_the_clock_needs_a_vllm_orchestrator(fake, tmp_path, capsys):
-    """Without --model's vLLM model, `sweep` refuses at once (preflight may be skipped); preflight checks it and
-    makes one request through the clock."""
+def test_a_sweep_with_the_clock_needs_raw_completions(fake, tmp_path, capsys):
+    """Without --model's vLLM model or Prime model with a chat_format, `sweep` refuses at once (preflight may be
+    skipped); preflight checks it and makes one request through the clock, and for a chat_format model checks
+    that the clock's rendering is the chat endpoint's prompt."""
     path = make_spec(tmp_path, dataset=None, dataset_path="tasks",
                      conditions={"clock": {"topology": "single", "interactive": {"cot_clock": "session"}}})
     make_tasks(path.parent / "tasks")
     spec = sweep.load_spec(path)
     assert go(spec) == 2 and fake.calls() == [] and not (spec.jobs_dir / "sweep_manifest.jsonl").exists()
-    assert "clock: interactive.cot_clock needs a vllm orchestrator" in capsys.readouterr().out
+    assert "clock: interactive.cot_clock needs an orchestrator served through raw completions" in capsys.readouterr().out
     assert sweep.preflight(spec) == 1 and fake.pinged_clocked == []
-    assert "needs a vllm orchestrator" in capsys.readouterr().out
+    assert "needs an orchestrator served through raw completions" in capsys.readouterr().out
     model = tmp_path / "local.yaml"
     model.write_text(yaml.safe_dump({"model": "Qwen/Qwen3.5-9B", "provider": "vllm"}))
     local = sweep.load_spec(path, model=model)
     sweep.preflight(local)
     out = capsys.readouterr().out
-    assert fake.pinged_clocked == ["Qwen/Qwen3.5-9B"] and "needs a vllm orchestrator" not in out
+    assert fake.pinged_clocked == ["Qwen/Qwen3.5-9B"] and "raw completions" not in out and fake.paritied == []
     assert "[PASS] request Qwen/Qwen3.5-9B with the clock in the reasoning" in out
+    prime = sweep.load_spec(path, model=REPO / "configs/prime/models/deepseek-v4.1-flash-1017.yaml")
+    sweep.preflight(prime)
+    out = capsys.readouterr().out
+    assert fake.paritied == ["deepseek/deepseek-v4.1-flash-1017"] and "raw completions" not in out
+    assert "[PASS] prompt of deepseek/deepseek-v4.1-flash-1017 rendered as deepseek-v4.1" in out
 
 
 def test_cot_clock_sweeps_load():
     """Each condition differs from its final_levels twin (*_questions) only in its clock; a sweep's own models are
-    on Sail, so the clock needs --model with a vLLM model (preflight's check, and the session's)."""
+    on Sail (chat only), so the clock needs --model with DeepSeek on Prime or a vLLM model (preflight's check, and
+    the session's)."""
+    for model, name in (("prime/models/deepseek-v4.1-flash-1017.yaml", "deepseek/deepseek-v4.1-flash-1017"),
+                        ("vllm/models/qwen3.5-9b.yaml", "Qwen/Qwen3.5-9B")):
+        spec = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml", model=REPO / "configs" / model)
+        assert not [p for p in sweep.check_interactive(spec) if "cot_clock" in p]
+        assert [m.model for m in sweep.clock_models(spec)] == [name]
     spec = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml",
                            model=REPO / "configs/vllm/models/qwen3.5-9b.yaml")
     levels = sweep.load_spec(REPO / "configs/sweeps/final_levels.yaml", model=REPO / "configs/vllm/models/qwen3.5-9b.yaml")
@@ -1197,10 +1215,8 @@ def test_cot_clock_sweeps_load():
         for d in (mine, twin):
             del d["interactive"]["cot_clock"], d["interactive"]["cot_clock_every_sec"], d["name"]
         assert mine == twin
-    assert not [p for p in sweep.check_interactive(spec) if "vllm orchestrator" in p]
-    assert [m.model for m in sweep.clock_models(spec)] == ["Qwen/Qwen3.5-9B"]
     own = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml")  # loads, but cannot run as is
-    assert len([p for p in sweep.check_interactive(own) if "needs a vllm orchestrator" in p]) == 9
+    assert len([p for p in sweep.check_interactive(own) if "served through raw completions" in p]) == 9
     assert sweep.clock_models(own) == []
     smoke = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock_smoke.yaml")
     assert sorted(smoke.configs) == [f"background_hinted_cot_{c}" for c in ("blank", "session", "utc")]

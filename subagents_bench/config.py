@@ -21,6 +21,8 @@ CHANGE_KINDS = ("cancel", "undo")  # interactive.change_of_plan
 COT_CLOCKS = ("session", "utc", "blank")  # interactive.cot_clock
 TOOL_NAMES = ("bash", "edit_file", "read_file", "list_dir", "search")
 PROVIDERS = ("prime", "sail", "vllm")  # subagents_bench.llm.PROVIDERS
+CHAT_FORMATS = ("deepseek-v4.1",)  # ModelConfig.chat_format: subagents_bench.cot_clock.CHAT_FORMATS
+CHAT_FORMAT_EFFORTS = {"deepseek-v4.1": (None, "low", "high", "max")}  # what each format renders
 
 
 class ConfigError(ValueError):
@@ -46,6 +48,10 @@ class ModelConfig:
     price_in: float | None = None
     price_cache_read: float | None = None
     price_out: float | None = None
+    # The model's own prompt format, for the clock in the reasoning on a provider without vLLM's /tokenize: the
+    # clock renders the conversation itself and decodes through the provider's raw /completions (Prime). Only
+    # the clock reads it; the chat path ignores it.
+    chat_format: str | None = None
 
 
 @dataclass
@@ -143,11 +149,12 @@ class InteractiveConfig:
     respond_within_sec: float | None = None
     respond_now_lead_sec: float = 10.0
     self_timer: bool = False
-    # Clock in the reasoning (docs/DESIGN.md, *Clock in the reasoning*; needs a vllm orchestrator): the harness
-    # writes the time into the orchestrator's reasoning while it thinks, about every cot_clock_every_sec of
-    # reasoning (none where it starts), by decoding the reply in segments (cot_clock.py). The clock: session ("[3:12
-    # elapsed]", the time since the session started) or utc ("[05:35:54 UTC]"); blank decodes the same segments and
-    # writes nothing (the control for the stamps). null: off (the chat endpoint, as before).
+    # Clock in the reasoning (docs/DESIGN.md, *Clock in the reasoning*; needs raw completions: a Prime orchestrator
+    # with a chat_format, or a vllm one): the harness writes the time into the orchestrator's reasoning while it
+    # thinks, about every cot_clock_every_sec of reasoning (none where it starts), by decoding the reply in
+    # segments (cot_clock.py). The clock: session ("[3:12 elapsed]", the time since the session started) or utc
+    # ("[05:35:54 UTC]"); blank decodes the same segments and writes nothing (the control for the stamps). null:
+    # off (the chat endpoint, as before).
     cot_clock: str | None = None
     cot_clock_every_sec: float = 10.0
 
@@ -257,6 +264,12 @@ def _check_model(where: str, m: ModelConfig) -> None:
             raise ConfigError(f"{where}.base_url: expected null or a URL like http://localhost:8000/v1, got {m.base_url!r}")
         if m.provider != "vllm":
             raise ConfigError(f"{where}.base_url: only provider vllm takes a base_url (got provider {m.provider!r})")
+    if m.chat_format is not None:
+        if m.chat_format not in CHAT_FORMATS:
+            raise ConfigError(f"{where}.chat_format: {m.chat_format!r} is not null or one of {', '.join(CHAT_FORMATS)}")
+        if m.provider != "prime":
+            raise ConfigError(f"{where}.chat_format: only provider prime takes a chat_format (its raw /completions; "
+                              f"got provider {m.provider!r})")
 
 
 def _check_interactive(cfg: ExperimentConfig) -> None:
@@ -342,8 +355,9 @@ def _check_timers(i: InteractiveConfig) -> None:
 
 
 def _check_cot_clock(i: InteractiveConfig) -> None:
-    """The clock in the reasoning: which clock, and how often. That the orchestrator is a vllm model is checked
-    once ``--model`` has replaced it (``cot_clock_problems``), since a sweep's own models are on Prime or Sail."""
+    """The clock in the reasoning: which clock, and how often. That the orchestrator is served through raw
+    completions (a vllm model, or a prime one with a ``chat_format``) is checked once ``--model`` has replaced it
+    (``cot_clock_problems``), since a sweep's own models serve chat only."""
     if i.cot_clock is not None and i.cot_clock not in COT_CLOCKS:
         raise ConfigError(f"interactive.cot_clock: {i.cot_clock!r} is not null or one of {', '.join(COT_CLOCKS)}")
     v = i.cot_clock_every_sec
@@ -352,12 +366,20 @@ def _check_cot_clock(i: InteractiveConfig) -> None:
 
 
 def cot_clock_problems(cfg: ExperimentConfig) -> list[str]:
-    """Why ``cfg`` cannot run its clock in the reasoning: it decodes through a vLLM server's /tokenize and
-    /v1/completions, so the orchestrator must be a vllm model."""
-    if cfg.interactive is None or cfg.interactive.cot_clock is None or cfg.orchestrator.provider == "vllm":
+    """Why ``cfg`` cannot run its clock in the reasoning. It writes into the reply while the model generates, so it
+    decodes through raw completions: a vLLM server's (/tokenize renders the prompt), or Prime's for a model whose
+    prompt the clock renders itself (``chat_format``). Sail serves chat only."""
+    o = cfg.orchestrator
+    if cfg.interactive is None or cfg.interactive.cot_clock is None or o.provider == "vllm":
         return []
-    return [f"interactive.cot_clock needs a vllm orchestrator (got provider {cfg.orchestrator.provider!r} for "
-            f"{cfg.orchestrator.model}): run it with --model configs/vllm/models/<model>.yaml"]
+    if o.provider == "prime" and o.chat_format is not None:
+        if o.reasoning_effort not in CHAT_FORMAT_EFFORTS[o.chat_format]:
+            return [f"interactive.cot_clock: {o.model}'s chat_format {o.chat_format} renders reasoning_effort "
+                    f"{', '.join(str(e) for e in CHAT_FORMAT_EFFORTS[o.chat_format])}, not {o.reasoning_effort!r}"]
+        return []
+    return [f"interactive.cot_clock needs an orchestrator served through raw completions (got provider {o.provider!r} "
+            f"for {o.model}, no chat_format): run it with --model configs/prime/models/deepseek-v4.1-flash-1017.yaml "
+            "or configs/vllm/models/<model>.yaml"]
 
 
 def _check_changes(i: InteractiveConfig) -> None:

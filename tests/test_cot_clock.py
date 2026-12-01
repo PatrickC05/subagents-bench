@@ -35,7 +35,8 @@ REPLY = ToolSpec("reply", "Reply.", {"type": "object", "properties": {
 SPAWN = ToolSpec("spawn_subagents", "Spawn.", {"type": "object", "properties": {
     "instructions": {"type": "array", "items": {"type": "string"}}}})
 T0 = 1000.0
-STAMP_RE = re.compile(r"\[(\d+:\d\d elapsed|\d\d:\d\d:\d\d UTC)\]\n")
+# a stamp opens a line and the model goes on writing it; one right before the end keeps no space
+STAMP_RE = re.compile(r"\[(\d+:\d\d elapsed|\d\d:\d\d:\d\d UTC)\](?: |\n|$)")
 LINES = "".join(f"Step {k}: check m{k}.\n" for k in range(1, 9))  # 8 lines of 18 characters
 HERMES = '<tool_call>\n{"name": "bash", "arguments": {"command": "ls -la", "timeout_sec": 5}}\n</tool_call>'
 
@@ -173,9 +174,10 @@ def test_stamps_go_into_the_reasoning_at_line_ends_and_the_tool_call_is_parsed()
 
     # nothing where the reasoning starts: 18 characters a line at 0.25 s each, so a stamp is due 3 s after the first
     # token, mid-line, and waits for the line's end at 4.5 s
-    assert r.reasoning.startswith("Step 1: check m1.\n[0:04 elapsed]\nStep 2")
+    assert r.reasoning.startswith("Step 1: check m1.\n[0:04 elapsed] Step 2")
     stamps = re.findall(r"\[(\d+:\d\d) elapsed\]", r.reasoning)
     assert stamps == ["0:04", "0:09", "0:13", "0:18", "0:22", "0:27", "0:31", "0:36"]
+    assert "elapsed]\n" not in r.reasoning  # never on a line of its own: the model goes on writing the stamp's line
     assert model_text(r.reasoning + "\n") == LINES  # the model's own text, unchanged
     assert r.tool_calls == [ToolCall(r.tool_calls[0].id, "bash", {"command": "ls -la", "timeout_sec": 5})]
     assert (r.text, r.finish_reason) == ("", "tool_calls")
@@ -183,7 +185,7 @@ def test_stamps_go_into_the_reasoning_at_line_ends_and_the_tool_call_is_parsed()
     # each segment goes on from the reply so far, stamps included; none after the reasoning closed
     assert server.continuations[0] == ""
     assert all(model_text(c) == out[:len(model_text(c))] for c in server.continuations)
-    assert server.continuations[-1].endswith("[0:36 elapsed]\n")
+    assert server.continuations[-1].endswith("[0:36 elapsed] ")
     # the output budget shrinks by what was written (stamps too), so prompt + max_tokens stays the same
     lens = [len(b["prompt"]) + b["max_tokens"] for b in server.bodies]
     assert len(set(lens)) == 1 and lens[0] == len(server.rendered) + 4000
@@ -243,7 +245,7 @@ def test_qwen3_template_the_reasoning_is_opened_here_and_utc_stamps():
     server = FakeVLLM(out, opens=False)
     r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server, "utc", 4.0))
     assert server.continuations[0] == "<think>\n"  # opened here, with nothing after it
-    assert r.reasoning == LINES[:18] + "[00:16:44 UTC]\n" + LINES[18:36] + "[00:16:49 UTC]"  # T0 = 1000 s
+    assert r.reasoning == LINES[:18] + "[00:16:44 UTC] " + LINES[18:36] + "[00:16:49 UTC]"  # T0 = 1000 s
     assert (r.text, r.tool_calls, r.finish_reason) == ("Done, nothing to run.", [], "stop")
 
 
@@ -252,10 +254,10 @@ def test_a_due_stamp_waits_at_most_line_wait_sec_for_the_line_to_end():
     server = FakeVLLM(out, dt=0.5)
     r = make_client(server).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server, every=1.0))
     first, second = r.reasoning.split("\n")[:2]
-    # due 1 s after the first token (0.5 s in); no line end, so written LINE_WAIT_SEC later, mid-line, on a line
-    # of its own
-    assert first == "x" * int((0.5 + 1.0 + cot_clock.LINE_WAIT_SEC) / 0.5) and second == "[0:04 elapsed]"
-    assert re.sub(r"\n?\[\d+:\d\d elapsed\]\n?", "", r.reasoning) == "x" * 40
+    # due 1 s after the first token (0.5 s in); no line end, so written LINE_WAIT_SEC later, mid-line, at the start
+    # of a new line, which the model goes on writing
+    assert first == "x" * int((0.5 + 1.0 + cot_clock.LINE_WAIT_SEC) / 0.5) and second.startswith("[0:04 elapsed] x")
+    assert re.sub(r"\n?\[\d+:\d\d elapsed\] ?", "", r.reasoning) == "x" * 40
 
 
 def test_a_stamp_never_splits_the_closing_tag():
@@ -358,8 +360,8 @@ def test_a_cancel_stops_the_segments_and_leaves_the_stamped_reasoning():
     with pytest.raises(CallInterrupted):
         client.complete("SYS", [Message("user", "hi")], [BASH], cancel=cancel, clock=session_clock(server))
     reasoning, text = cancel.streamed()
-    assert reasoning == LINES[:18] + "[0:04 elapsed]\n" + LINES[18:36] + "[0:09 elapsed]\n" + \
-        LINES[36:54] + "[0:13 elapsed]\n" and text == ""
+    assert reasoning == LINES[:18] + "[0:04 elapsed] " + LINES[18:36] + "[0:09 elapsed] " + \
+        LINES[36:54] + "[0:13 elapsed] " and text == ""
     assert seen == [False] and cancel.acc.record_fields()["n_stamps"] == 3
     assert cancel.acc.record_fields()["n_segments"] == 4  # the fourth was requested, then cancelled
 
@@ -371,8 +373,9 @@ def test_in_tool_call_once_a_tool_call_streams():
     assert cancel.in_tool_call
 
 
-def test_needs_a_vllm_server():
-    with pytest.raises(ProviderError, match="vllm"):
+def test_needs_raw_completions(monkeypatch):
+    monkeypatch.setenv("PRIME_API_KEY", "k")
+    with pytest.raises(ProviderError, match="vllm server, or a prime model with a chat_format"):
         cot_clock.complete(ChatClient(ModelConfig(model="m", provider="prime")), "S", [], [], CotClock(str, 1.0))
 
 
@@ -461,13 +464,13 @@ def test_bad_cot_clock_configs(over, match):
         make_config(interactive=over)
 
 
-def test_the_orchestrator_must_be_a_vllm_model(tmp_path):
+def test_the_orchestrator_must_be_served_through_raw_completions(tmp_path):
     cfg = make_config(interactive={"cot_clock": "session"})  # the fake models are on Prime
-    assert cot_clock_problems(cfg) and "--model configs/vllm/models" in cot_clock_problems(cfg)[0]
+    assert cot_clock_problems(cfg) and "configs/prime/models/deepseek-v4.1-flash-1017.yaml" in cot_clock_problems(cfg)[0]
     assert not cot_clock_problems(make_config(interactive={"cot_clock": "utc"}, orchestrator={"provider": "vllm"}))
     assert not cot_clock_problems(make_config(interactive={}))
     rec = EpisodeRecorder(tmp_path / "ep", cfg, task_name="t")
-    with pytest.raises(ConfigError, match="vllm"):
+    with pytest.raises(ConfigError, match="raw completions"):
         InteractiveOrchestrator(cfg, None, rec, str(tmp_path), [], FakeFactory({}))
 
 
@@ -504,10 +507,10 @@ def test_a_session_with_the_clock(tmp_path):
     assert req["system"].endswith(cot_clock_note("session", 5, 0, 4.0)) and "every 5 seconds" in req["system"]
     assert req["clock"].every_sec == 5 and req["clock"].stamp(r["episode"]["session_t0"] + 61) == "[1:01 elapsed]"
     calls = [c for c in r["calls"] if c["role"] == "orchestrator"]
-    assert all(c["n_stamps"] == 1 and c["n_segments"] == 1 for c in calls)
-    assert r["episode"]["n_cot_stamps"] == len(calls)
+    assert all(c["n_stamps"] == 0 and c["n_segments"] == 1 for c in calls)  # short: no stamp, as in blank
+    assert r["episode"]["n_cot_stamps"] == 0
     turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
-    assert turn["reasoning"] == "[0:00 elapsed]\nBug in m0."
+    assert turn["reasoning"] == "Bug in m0."
     system = next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]
     assert "## Clock" in system
 
@@ -527,10 +530,273 @@ def test_utc_and_blank_sessions(tmp_path, kind):
     turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
     if kind == "utc":  # the paragraph names the session's real start and end
         assert system.endswith(cot_clock_note("utc", 10, t0, 4.0)) and f"started at {utc_clock(t0)} UTC" in system
-        assert re.fullmatch(r"\[\d\d:\d\d:\d\d UTC\]\nBug in m0\.", turn["reasoning"])
+        assert turn["reasoning"] == "Bug in m0."  # short: no stamp
     else:  # nothing written and nothing said: the prompt is the twin's
         assert "## Clock" not in system and turn["reasoning"] == "Bug in m0."
         assert r["episode"]["n_cot_stamps"] == 0 and all(c.get("n_segments") == 1 for c in r["calls"])
+
+
+# --- DeepSeek-V4.1 through Prime's raw /completions (the prompt rendered here) ---------------------
+
+DS_TAGS = ("</think>", "<think>", "｜DSML｜")
+DSML_CALL = ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="bash">\n'
+             '<｜DSML｜ parameter name="command" string="true">ls -la</｜DSML｜ parameter>\n'
+             '<｜DSML｜ parameter name="timeout_sec" string="false">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+             '</｜DSML｜ calls>')
+
+
+def ds_tokenize(text: str) -> list[str]:
+    """One token a character, each tag one token, as in DeepSeek's tokenizer (token texts, as Prime's logprobs)."""
+    out, i = [], 0
+    while i < len(text):
+        tag = next((t for t in DS_TAGS if text.startswith(t, i)), None)
+        out.append(tag or text[i])
+        i += len(tag) if tag else 1
+    return out
+
+
+def prime_model_text(cont: str, out: str) -> str:
+    """The model's own text in a continuation: the stamps out, and the newline a mid-line stamp put before itself
+    (one the model did not write)."""
+    res, i = "", 0
+    for m in STAMP_RE.finditer(cont):
+        res += cont[i:m.start()]
+        if res.endswith("\n") and not out.startswith(res):
+            res = res[:-1]
+        i = m.end()
+    return res + cont[i:]
+
+
+class PrimeStream(httpx.SyncByteStream):
+    """One /completions segment: ``per_chunk`` tokens a chunk with their texts in logprobs, the clock moving ``dt`` a
+    token; the reply's last chunk carries the EOS as an empty token, then an empty chunk, then usage."""
+
+    def __init__(self, server: "FakePrime", pos: int, max_tokens: int, prompt_tokens: int):
+        self.server, self.pos, self.max_tokens, self.prompt_tokens = server, pos, max_tokens, prompt_tokens
+
+    def __iter__(self):
+        s = self.server
+        s.t[0] += s.prefill
+        toks = ds_tokenize(s.out[self.pos:])[: self.max_tokens]
+        stop = len(toks) == len(ds_tokenize(s.out[self.pos:]))
+        for i in range(0, len(toks), s.per_chunk):
+            time.sleep(s.sleep)
+            if s.fail_at is not None and self.pos + i >= s.fail_at:
+                s.fail_at = None
+                raise httpx.ReadError("connection reset by peer")
+            chunk = toks[i:i + s.per_chunk]
+            s.t[0] += s.dt * len(chunk)
+            last = i + s.per_chunk >= len(toks)
+            # a character outside ASCII comes as two byte tokens whose texts do not make up the chunk's text
+            tokens = [b for t in chunk for b in (["\ufffd", "\ufffd"] if not t.isascii() else [t])]
+            tokens += [""] if last and stop else []
+            yield event({"choices": [{"index": 0, "text": "".join(chunk), "logprobs": {"tokens": tokens},
+                                      "finish_reason": ("stop" if stop else "length") if last else None}]})
+        yield event({"choices": []})
+        yield event({"choices": [], "usage": {"prompt_tokens": self.prompt_tokens,
+                                              "completion_tokens": sum(1 + (not t.isascii()) for t in toks) + stop,
+                                              "prompt_tokens_details": {"cached_tokens": 0}}})
+        yield b"data: [DONE]\n\n"
+
+
+class FakePrime:
+    """Prime's /api/v1/completions for DeepSeek-V4.1: a text prompt, refusing vLLM's return_token_ids as Prime
+    does. Where the model is comes from the prompt: what follows the call's first prompt, stamps removed (so text
+    the client dropped after a stamp is generated again)."""
+
+    def __init__(self, out: str, dt: float = 0.25, per_chunk: int = 3, sleep: float = 0.0, prefill: float = 0.0,
+                 fail_at: int | None = None):
+        self.out, self.dt, self.per_chunk, self.sleep, self.prefill = out, dt, per_chunk, sleep, prefill
+        self.fail_at = fail_at  # the stream breaks once on reaching this character of out
+        self.t = [T0]
+        self.rendered: str | None = None
+        self.bodies: list[dict] = []
+        self.continuations: list[str] = []
+        self.chat_prompt_tokens: int | None = None  # the chat endpoint's count, for prompt_parity
+
+    def new_call(self, prompt: str) -> bool:
+        if self.rendered is None or not prompt.startswith(self.rendered):
+            return True
+        return not self.out.startswith(prime_model_text(prompt[len(self.rendered):], self.out))
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path == "/api/v1/chat/completions":
+            assert body["stream"] is False and body["reasoning"] == {"effort": "high"}
+            return httpx.Response(200, json={"choices": [], "usage": {"prompt_tokens": self.chat_prompt_tokens}})
+        assert request.url.path == "/api/v1/completions", request.url.path
+        if "return_token_ids" in body:
+            return httpx.Response(400, json={"error": {"message": "Validation: Unsupported parameter(s): "
+                                                                  "`return_token_ids`"}})
+        if not body.get("stream"):  # prompt_parity's count
+            return httpx.Response(200, json={"choices": [], "usage": {"prompt_tokens": len(ds_tokenize(body["prompt"]))}})
+        if self.new_call(body["prompt"]):
+            self.rendered = body["prompt"]
+        cont = body["prompt"][len(self.rendered):]
+        self.continuations.append(cont)
+        self.bodies.append(body)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=PrimeStream(self, len(prime_model_text(cont, self.out)), body["max_tokens"],
+                                                 len(ds_tokenize(body["prompt"]))))
+
+
+def make_prime_client(server: FakePrime, monkeypatch, **cfg) -> ChatClient:
+    monkeypatch.setenv("PRIME_API_KEY", "k")
+    m = ModelConfig(**{"model": "deepseek/deepseek-v4.1-flash-1017", "provider": "prime", "chat_format": "deepseek-v4.1",
+                       "reasoning_effort": "high", "max_output_tokens": 4000, **cfg})
+    return ChatClient(m, transport=httpx.MockTransport(server), sleep=lambda s: None, rng=NoSleepRng())
+
+
+def test_prime_stamps_stand_on_their_own_lines_and_the_dsml_call_is_parsed(monkeypatch):
+    out = LINES + "</think>Looking at it.\n\n" + DSML_CALL
+    server = FakePrime(out)
+    client = make_prime_client(server, monkeypatch)
+    r = client.complete("SYS", [Message("user", "Fix #1.")], [BASH], clock=session_clock(server))
+    assert server.rendered.startswith("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 ")
+    assert server.rendered.endswith("<｜User｜>Fix #1.<｜Assistant｜><think>")
+    # 3 tokens a chunk, 0.25 s a token: due 3 s after the first token, written at the next line end
+    assert r.reasoning.startswith("Step 1: check m1.\n[0:04 elapsed]\nStep 2: check m2.\n[0:09 elapsed]\nStep 3")
+    assert STAMP_RE.sub("", r.reasoning + "\n") == LINES and r.n_stamps == 8 and r.n_segments == 9
+    assert r.tool_calls == [ToolCall(r.tool_calls[0].id, "bash", {"command": "ls -la", "timeout_sec": 5})]
+    assert (r.text, r.finish_reason) == ("Looking at it.", "tool_calls")
+    assert all("logprobs" in b and "return_token_ids" not in b for b in server.bodies)
+    assert all(c.endswith("elapsed]\n") for c in server.continuations[1:])  # each goes on from its stamp's line
+
+
+def test_the_reasoning_after_each_stop_and_stamps_the_model_writes_itself(monkeypatch):
+    """Per stop: the reasoning tokens the model wrote before the next stop or its end (0: it stopped thinking
+    there); blank's stops count the same way. A stamp-like line the harness did not write is the model's."""
+    out = LINES + "</think>Done."
+    server = FakePrime(out)
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server))
+    assert r.reasoning_after_cuts == [18] * 7 + [0] and r.n_model_stamps == 0  # a line each, then </think>
+    # each stamp shows the time the harness wrote it, in order
+    assert [cot_stamp("session", t, T0) for t in r.stamp_times] == [f"[{x}]" for x in STAMP_RE.findall(r.reasoning)]
+    assert r.stamp_times == sorted(r.stamp_times) and len(r.stamp_times) == r.n_stamps
+    server = FakePrime(out)
+    b = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [],
+                                                        clock=session_clock(server, "blank"))
+    assert b.n_stamps == 0 and b.reasoning_after_cuts == r.reasoning_after_cuts
+    server = FakePrime("Step 1: check m1.\n[9:59 elapsed]\nDone thinking.</think>ok")
+    m = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [],
+                                                        clock=session_clock(server, every=60.0))
+    assert (m.n_stamps, m.n_model_stamps) == (0, 1)
+
+
+def test_prime_counts_tokens_from_logprobs(monkeypatch):
+    """The model's tokens from the token texts in each chunk's logprobs: the reasoning's before </think>, all with
+    the EOS. A stamp due inside a merged chunk comes at its line end, and the chunk's rest is dropped (streamed,
+    not in the reply: the next segment generates it again)."""
+    out = LINES + "</think>Done."
+    server = FakePrime(out, per_chunk=7)
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server))
+    assert STAMP_RE.sub("", r.reasoning + "\n") == LINES and r.text == "Done."
+    assert r.reasoning_tokens == len(LINES) and r.completion_tokens == len(ds_tokenize(out)) + 1  # + the EOS
+    assert r.n_stamps >= 1 and r.n_dropped_tokens > 0
+    assert r.tokens_estimated  # the conversation's tokens: the last segment's prompt less an estimated continuation
+
+
+def test_prime_reasoning_shorter_than_the_interval_goes_as_blank(monkeypatch):
+    out = "Quick look.</think>" + DSML_CALL
+    replies = {}
+    for kind in ("session", "blank"):
+        server = FakePrime(out)
+        r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [BASH],
+                                                            clock=session_clock(server, kind, 10.0))
+        replies[kind] = (r.reasoning, r.n_stamps, r.n_segments, server.continuations, r.tool_calls[0].arguments)
+        assert r.prompt_tokens == len(ds_tokenize(server.rendered)) and not r.tokens_estimated  # one segment: exact
+    assert replies["session"] == replies["blank"] == ("Quick look.", 0, 1, [""], {"command": "ls -la", "timeout_sec": 5})
+
+
+def test_prime_a_call_cut_off_by_the_output_limit_does_not_run(monkeypatch):
+    out = "Plan.</think>" + DSML_CALL
+    server = FakePrime(out)
+    r = make_prime_client(server, monkeypatch, max_output_tokens=40).complete(
+        "SYS", [Message("user", "hi")], [BASH], clock=session_clock(server, every=10.0))
+    assert r.finish_reason == "length" and r.tool_calls == [] and "<｜DSML｜ calls>" in r.text
+
+
+def test_prime_a_due_stamp_waits_for_the_line_then_goes_mid_line(monkeypatch):
+    out = "x" * 40 + "\n</think>ok"
+    server = FakePrime(out, dt=0.5, per_chunk=2)
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server, every=1.0))
+    first, second = r.reasoning.split("\n")[:2]
+    assert set(first) == {"x"} and second.startswith("[0:0") and second.endswith("elapsed]")
+    assert re.sub(r"\n?\[\d+:\d\d elapsed\]\n?", "", r.reasoning) == "x" * 40 and r.text == "ok"
+
+
+def test_prime_a_failed_segment_goes_on_from_what_it_streamed(monkeypatch):
+    out = LINES + "</think>Done."
+    server = FakePrime(out, fail_at=25)
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server))
+    assert STAMP_RE.sub("", r.reasoning + "\n") == LINES and r.text == "Done." and r.n_attempts == 2
+    assert r.completion_tokens == len(ds_tokenize(out)) + 1  # nothing counted twice
+
+
+def test_prime_byte_tokens_feed_the_chunk_whole(monkeypatch):
+    """A character split across byte tokens: the tokens' texts do not make up the chunk's, so the chunk is fed
+    whole and each byte token counts."""
+    out = "Café test.\n</think>ok"
+    server = FakePrime(out, per_chunk=4)
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server, every=60.0))
+    assert r.reasoning == "Café test." and r.text == "ok"
+    assert r.completion_tokens == len(ds_tokenize(out)) + 1 + 1 and r.reasoning_tokens == len("Café test.\n") + 1
+
+
+def test_prime_a_stamp_at_the_budget_still_ends_with_a_reported_prompt(monkeypatch):
+    """The budget is spent only by the model's own tokens: the last segment runs to the end and reports usage, so the
+    prompt's tokens are known even when a stamp's estimate reaches max_output_tokens."""
+    out = LINES + "</think>Done."
+    server = FakePrime(out)
+    r = make_prime_client(server, monkeypatch, max_output_tokens=20).complete(
+        "SYS", [Message("user", "hi")], [], clock=session_clock(server, every=3.0))
+    assert r.finish_reason == "length" and r.n_stamps == 1 and r.completion_tokens <= 20
+    assert r.prompt_tokens > 0 and r.tokens_estimated
+
+
+def test_prompt_parity(monkeypatch):
+    server = FakePrime("")
+    client = make_prime_client(server, monkeypatch)
+    messages = [Message("user", "Fix the bug in a.py.")]
+    server.chat_prompt_tokens = None
+    assert "counts None" in cot_clock.prompt_parity(client)
+    rendered = []
+    original = server.__call__
+
+    def handler(request):
+        body = json.loads(request.content)
+        if "prompt" in body:
+            rendered.append(body["prompt"])
+            server.chat_prompt_tokens = len(ds_tokenize(body["prompt"]))
+        return original(request)
+
+    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    # the chat request goes first; equal counts from then on
+    server.chat_prompt_tokens = 1
+    assert "counts 1 prompt tokens" in cot_clock.prompt_parity(client)
+    assert cot_clock.prompt_parity(client) is None
+    assert "<tool_result>print(1)" in rendered[-1] and "Look at the file first.\n[0:04 elapsed]\n" in rendered[-1]
+
+
+def test_chat_format_configs():
+    with pytest.raises(ConfigError, match="only provider prime takes a chat_format"):
+        make_config(orchestrator={"provider": "sail", "chat_format": "deepseek-v4.1"})
+    with pytest.raises(ConfigError, match="chat_format: 'qwen' is not null or one of deepseek-v4.1"):
+        make_config(orchestrator={"chat_format": "qwen"})
+    prime = {"provider": "prime", "chat_format": "deepseek-v4.1", "reasoning_effort": "high"}
+    assert not cot_clock_problems(make_config(interactive={"cot_clock": "session"}, orchestrator=prime))
+    medium = cot_clock_problems(make_config(interactive={"cot_clock": "session"},
+                                            orchestrator={**prime, "reasoning_effort": "medium"}))
+    assert medium and "renders reasoning_effort None, low, high, max, not 'medium'" in medium[0]
+    sail = cot_clock_problems(make_config(interactive={"cot_clock": "utc"}, orchestrator={"provider": "sail"}))
+    assert sail and "provider 'sail'" in sail[0]
+
+
+def test_the_note_says_where_the_stamps_stand():
+    assert "at the start of a line, like [3:12 elapsed]" in cot_clock_note("session", 10, 0, 60)
+    assert "on a line of its own like [3:12 elapsed]" in cot_clock_note("session", 10, 0, 60, own_line=True)
+    assert cot_clock.stamp_on_own_line(ModelConfig(model="m", provider="prime", chat_format="deepseek-v4.1"))
+    assert not cot_clock.stamp_on_own_line(ModelConfig(model="m", provider="vllm"))
 
 
 # --- a session against the fake vLLM server (the real client, real time) -----------------------------
@@ -554,8 +820,9 @@ class SessionVLLM(FakeVLLM):
         return super().__call__(request)
 
 
-def vllm_session(tmp_path, server: SessionVLLM, timers=(), **interactive):
-    cfg = make_config(**merge(FAST, {"interactive": {"cot_clock": "session", "cot_clock_every_sec": 0.2, **interactive}}))
+def vllm_session(tmp_path, server: SessionVLLM, timers=(), orchestrator=None, **interactive):
+    cfg = make_config(**merge(FAST, {"interactive": {"cot_clock": "session", "cot_clock_every_sec": 0.2, **interactive},
+                                     **({"orchestrator": orchestrator} if orchestrator else {})}))
     task = make_task(tmp_path, 1)
     hints = schedule(cfg.interactive, task, "task-1")[:1]
     work = tmp_path / "work"
@@ -626,3 +893,66 @@ def test_preflight_pings_through_the_clock(monkeypatch):
     missing = httpx.MockTransport(lambda request: httpx.Response(404, json={"detail": "Not Found"}))
     monkeypatch.setattr(sweep, "ChatClient", lambda cfg: ChatClient(cfg, transport=missing))
     assert "/tokenize: HTTP 404" in sweep.ping(m, clocked=True)
+
+
+class SessionPrime(FakePrime):
+    """One scripted output per orchestrator call on the fake Prime (a new call: a prompt that does not go on from
+    the last one; then empty replies)."""
+
+    def __init__(self, outs: list[str], sleep: float = 0.01):
+        super().__init__("", dt=0.0, sleep=sleep)
+        self.outs = list(outs)
+        self.calls: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path == "/api/v1/completions" and body.get("stream") and self.new_call(body["prompt"]):
+            self.out, self.rendered = (self.outs.pop(0) if self.outs else "</think>"), None
+            self.calls.append(self.out)
+        return super().__call__(request)
+
+
+DS_REPLY = ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="reply">\n<｜DSML｜ parameter name="to" string="false">1</｜DSML｜ '
+            'parameter>\n<｜DSML｜ parameter name="text" string="true">On it.</｜DSML｜ parameter>\n<｜DSML｜ parameter '
+            'name="eta_min" string="false">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+
+
+def test_a_clocked_session_on_a_fake_prime(tmp_path, monkeypatch):
+    """The whole session on DeepSeek-V4.1 through Prime: the prompt rendered here, stamps on their own lines, the
+    DSML call run, and the stamped reasoning rendered back into the next call's prompt."""
+    monkeypatch.setenv("PRIME_API_KEY", "k")
+    server = SessionPrime(["Bug #1 is in m0, an off-by-one.\n" * 4 + "</think>" + DS_REPLY])
+    prime = {"provider": "prime", "model": "deepseek/deepseek-v4.1-flash-1017", "chat_format": "deepseek-v4.1",
+             "reasoning_effort": "high"}
+    exit_reason, r = vllm_session(tmp_path, server, orchestrator=prime)
+    assert exit_reason == "idle"
+    first, *rest = [c for c in r["calls"] if c["role"] == "orchestrator"]
+    assert first["n_stamps"] >= 1 and first["n_segments"] == first["n_stamps"] + 1 and "n_dropped_tokens" in first
+    assert first["reasoning_tokens"] == len("Bug #1 is in m0, an off-by-one.\n") * 4
+    (reply,) = r["replies"]
+    assert (reply["to"], reply["text"], reply["eta_min"]) == (1, "On it.", 3)
+    turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
+    assert re.search(r"off-by-one\.\n\[0:0\d elapsed\]\nBug #1", turn["reasoning"])
+    system = next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]
+    assert "on a line of its own like [3:12 elapsed]" in system
+    # the next call's prompt holds the first call's reasoning, stamps and all, and its call
+    later = server.rendered
+    assert turn["reasoning"] + "</think>\n\n<｜DSML｜ calls>" in later and "<tool_result>" in later
+
+
+def test_an_interrupted_prime_call_records_its_streamed_tokens(tmp_path, monkeypatch):
+    """A timer interrupt on a clocked Prime call: its output counts are the tokens it streamed (from the logprobs),
+    not chunks times a guessed size; only its prompt is estimated (Prime reports it with a finished segment)."""
+    monkeypatch.setenv("PRIME_API_KEY", "k")
+    long = "Thinking about m0.\n" * 200
+    server = SessionPrime([long, "</think>" + DS_REPLY], sleep=0.005)
+    prime = {"provider": "prime", "model": "deepseek/deepseek-v4.1-flash-1017", "chat_format": "deepseek-v4.1",
+             "reasoning_effort": "high"}
+    exit_reason, r = vllm_session(tmp_path, server, timers=[{"source": "user", "delay_sec": 0.6, "msg_id": 1}],
+                                  wall_clock_sec=8.0, orchestrator=prime)
+    stopped = next(c for c in r["calls"] if c.get("interrupt_cause") == "timer")
+    kept = next(t for t in r["transcript"] if t["msg_role"] == "assistant" and t["call_id"] == stopped["call_id"])
+    streamed = len(STAMP_RE.sub("", kept["content"].removesuffix("\n\n[interrupted]")))
+    assert stopped["reasoning_tokens"] == stopped["completion_tokens"] and \
+        streamed - 3 <= stopped["completion_tokens"] <= streamed + 3  # a token a character, not 16
+    assert stopped["tokens_estimated"] and stopped["prompt_tokens"] > 0

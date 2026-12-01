@@ -2,11 +2,10 @@
 # checks and questions, on click only, for background_hinted with each clock (3 jobs, 3 sessions). It checks
 # that the stamps reach the model's reasoning (calls.jsonl n_stamps, the transcript's reasoning), what they
 # cost (stamp_pause_sec, against blank) and that the model goes on reasoning after them (reasoning_tokens,
-# against blank). A stamp comes every second of reasoning here, not every 10 s, so that a model that thinks
-# briefly (Qwen3.5-9B's calls take about a second) still reaches the stamps; Qwen3-32B thinks long enough for
-# the sweep's interval (configs/vllm/models/qwen3-32b.yaml).
+# against blank). A stamp comes every second of reasoning here, not every 10 s, so that a call that thinks
+# briefly still reaches the stamps (DeepSeek on Prime streams about 150 tokens a second).
 #   mkdir -p jobs/swe_interactive_cot_clock_smoke/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_clock_smoke/hints/
-#   scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_clock_smoke.yaml --model configs/vllm/models/qwen3.5-9b.yaml
+#   scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_clock_smoke.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml
 extends: configs/sweeps/swe_interactive_cot_clock.yaml
 name: swe_interactive_cot_clock_smoke
 tasks: [swe-sweep__click]

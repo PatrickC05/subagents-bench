@@ -35,10 +35,11 @@ and the next step delivers "Respond now.". A ``reply`` cancels the timers about 
 wakes when a timer fires, and an idle session stays open while one is pending. The user sets them with
 ``interactive.respond_within_sec`` (one per message), the model with ``set_timer`` (``self_timer``).
 
-With ``interactive.cot_clock`` (docs/DESIGN.md, *Clock in the reasoning*; a vllm orchestrator), every orchestrator
-call is decoded in segments with the time written into its reasoning (:mod:`subagents_bench.cot_clock`): when it
-starts and about every ``cot_clock_every_sec``, as time since the session started or UTC; a paragraph at the end
-of the system prompt says so. ``blank`` decodes the same segments and writes nothing.
+With ``interactive.cot_clock`` (docs/DESIGN.md, *Clock in the reasoning*; a vllm orchestrator, or a Prime one with a
+``chat_format``), every orchestrator call is decoded in segments with the time written into its reasoning
+(:mod:`subagents_bench.cot_clock`) about every ``cot_clock_every_sec`` of reasoning, as time since the session
+started or UTC; a paragraph at the end of the system prompt says so. ``blank`` decodes the same segments and
+writes nothing.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from .config import ConfigError, ExperimentConfig, cot_clock_problems
-from .cot_clock import CotClock
+from .cot_clock import CotClock, stamp_on_own_line
 from .environment import AgentStopped
 from .hints import Hint, answered_by_text
 from .llm import (BillingError, CallCancel, CallInterrupted, ChatClient, LLMError, Message, ToolCall, ToolResult,
@@ -247,7 +248,8 @@ class InteractiveOrchestrator(Orchestrator):
         about them (none for blank; the UTC clock names the session's start and end)."""
         kind, t0 = self.icfg.cot_clock, self.t0
         self.cot_clock = CotClock(stamp=lambda t: cot_stamp(kind, t, t0), every_sec=self.icfg.cot_clock_every_sec)
-        self.system += cot_clock_note(kind, self.icfg.cot_clock_every_sec, t0, self.icfg.wall_clock_sec)
+        self.system += cot_clock_note(kind, self.icfg.cot_clock_every_sec, t0, self.icfg.wall_clock_sec,
+                                      own_line=stamp_on_own_line(self.cfg.orchestrator))
 
     def _on_deadline(self) -> None:
         self.deadline_hit = True

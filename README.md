@@ -758,12 +758,14 @@ needs `SAIL_API_KEY`.
 Messages and step notes tell the agent the time between its turns, but a model
 that thinks for minutes reads none of it while it thinks. With
 `interactive.cot_clock`, the harness writes the time into the orchestrator's
-reasoning while the model is still thinking: about every `cot_clock_every_sec`
-(10 s) of reasoning, each stamp on a line of its own (docs/DESIGN.md, *Clock in
-the reasoning*). Nothing is written where the reasoning starts, since the prompt
-already states the time there. It needs a vLLM model: the reply is
-decoded in segments through `/tokenize` and `/v1/completions`, with a stamp
-between them.
+reasoning while the model is still thinking, about every `cot_clock_every_sec`
+(10 s) of reasoning (docs/DESIGN.md, *Clock in the reasoning*). Nothing is
+written where the reasoning starts, since the prompt already states the time
+there. It needs raw completions, where the client can stop the reply, add a
+stamp and go on from it: DeepSeek-V4.1-Flash on Prime
+(`configs/prime/models/deepseek-v4.1-flash-1017.yaml`, whose `chat_format`
+lets the client render the prompt itself), or a vLLM model. Sail serves chat
+only.
 
 | `interactive.cot_clock` | The stamp |
 |---|---|
@@ -771,20 +773,20 @@ between them.
 | `utc` | `[05:35:54 UTC]`: the system prompt gives the session's start and end in UTC |
 | `blank` | none: the same segments, as the control for the stamps |
 
+A stamp stands on a line of its own for DeepSeek, and opens a line that the
+model goes on writing for Qwen (`[3:21 elapsed] Now check m2.`).
 `configs/sweeps/swe_interactive_cot_clock.yaml` runs final_levels' L2 sessions
 for background_hinted, manager_background and manager_owner with each clock
 (9 jobs, 54 sessions). Each condition's twin without the clock is
-final_levels' `*_questions`, run with the same `--model`.
-`swe_interactive_cot_clock_smoke.yaml` is a 4-minute smoke on click. Each
-clocked call records `n_stamps`, `n_segments` and `stamp_pause_sec` (what the
-stamps cost) in `calls.jsonl`. Each stamp starts a new request, which reuses
-the prefix cache. Qwen3.5 is a hybrid model, and vLLM before 0.26 serves it
-without prefix caching unless `vllm serve` gets `--enable-prefix-caching`.
+final_levels' `*_questions`, run with the same `--model`: preflight checks that
+the clock's rendering is the prompt the twin gets from Prime's chat endpoint.
+`swe_interactive_cot_clock_smoke.yaml` is a 4-minute smoke on click, with a
+stamp every second. Each clocked call records `n_stamps`, `n_segments` and
+`stamp_pause_sec` (what the stamps cost) in `calls.jsonl`.
 
 ```bash
-export VLLM_BASE_URL=http://<gpu-node>:8000/v1
 mkdir -p jobs/swe_interactive_cot_clock/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_clock/hints/
-scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_clock.yaml --model configs/vllm/models/qwen3.5-9b.yaml --jobs-at-once 6
+scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_clock.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml --jobs-at-once 6
 ```
 
 ### Models: the same sweeps on Prime Inference

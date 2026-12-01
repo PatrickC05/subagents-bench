@@ -493,22 +493,28 @@ no timer is set.
 
 **Clock in the reasoning.** Harnesses give the model the time between turns: here, the `[m:ss elapsed]` headers
 of the messages and the note after each step. A model that thinks for minutes reads none of it while it thinks.
-With `interactive.cot_clock` (a vllm orchestrator that thinks, such as Qwen3 or Qwen3.5), the harness writes
-the time into the orchestrator's reasoning while the model is still thinking: about every
-`cot_clock_every_sec` (default 10 s) of reasoning, each stamp on a line of its own. Nothing is written where the
-reasoning starts. The prompt already states the time there (the note after each step, the messages' headers),
-and a stamp as the reasoning's first line made Qwen3.5-9B end its reasoning at once: in a smoke on vLLM, 18 of
-135 turns reasoned past the opening stamp, against 34 of 34 for blank. A turn that ended at its stamp then sat
-in the next calls' history as `<think>\n[3:09 elapsed]\n</think>`, which the model copied. The
+With `interactive.cot_clock`, the harness writes the time into the orchestrator's reasoning while the model is
+still thinking, about every `cot_clock_every_sec` (default 10 s) of reasoning. It needs raw completions, where
+the client can stop the reply and go on from it: DeepSeek-V4.1-Flash on Prime (`--model
+configs/prime/models/deepseek-v4.1-flash-1017.yaml`, whose `chat_format` lets the client render the prompt), or
+a vllm orchestrator that thinks, such as Qwen3 or Qwen3.5. Sail serves chat only. Nothing is written where the
+reasoning starts: the prompt already states the time there (the note after each step, the messages' headers).
+In a smoke on vLLM, a stamp as Qwen3.5-9B's first line of reasoning ended its reasoning: 18 of 135 turns
+reasoned past it, against 34 of 34 for blank. A turn that ended at its stamp then sat in the next calls'
+history as `<think>\n[3:09 elapsed]\n</think>`, which the model copied. How a stamp stands depends on the model
+family (`cot_clock.ChatFormat.stamp_end`). For Qwen it opens a line, with a space after it, and the model goes on
+writing that line (`[3:21 elapsed] Now check m2.`). For DeepSeek it stands on a line of its own: in a test on
+Prime at line ends in the middle of DeepSeek-V4.1-Flash's reasoning, a stamp it had to go on from mid-line ended
+the reasoning more often (3 of 14 continuations against 0 of 14). The
 clock is `session` (`[3:12 elapsed]`, the time since the session started, the clock of the messages) or `utc`
 (`[05:35:54 UTC]`). A paragraph at the end of the system prompt says the stamps come from the harness, and with
 `utc` gives the session's start and end in UTC. `blank` decodes the same way and writes nothing, with the
 twin's prompt: the control that separates the stamps from the decoding.
 
 A request cannot take new text while it generates, so `subagents_bench/cot_clock.py` decodes the reply in
-segments. The prompt is the conversation rendered by the server's own chat template: `/tokenize` with the
-messages and tools, as `/v1/chat/completions` would render them. Each segment streams from `/v1/completions`
-with the prompt's token ids followed by the reply so far, tokenized again. A template that ends with `<think>`
+segments. On vLLM the prompt is the conversation rendered by the server's own chat template: `/tokenize` with
+the messages and tools, as `/v1/chat/completions` would render them. Each segment streams from `/v1/completions`
+with the prompt's token ids followed by the reply so far, tokenized again. Prime has no `/tokenize`; see below. A template that ends with `<think>`
 (Qwen3.5) opens the reasoning; otherwise the client opens it (Qwen3). Once a stamp is due, the segment stops at
 the next line end, or `LINE_WAIT_SEC` (3 s) later mid-line, never inside a tag that is still streaming.
 Closing the stream makes vLLM abort the request. The next segment starts with the stamp appended, so the model
@@ -531,30 +537,57 @@ cut short, and with no other call the reply's `finish_reason` stays `length`. On
 `CallCancel.in_tool_call` is true, so a response timer lets the call act. A timer interrupt keeps the partial
 reply, stamps included, as a visible turn ending in `[interrupted]`; a message interrupt drops it, as before.
 
+On Prime (a model with `chat_format: deepseek-v4.1`), `subagents_bench/deepseek_v41.py` renders the
+conversation itself, as DeepSeek's reference encoder does (`encoding/encoding.py` of the model repository; the
+tests check its own test case): the effort line (`high` is a budget of 75), the tools paragraph, every turn's
+earlier reasoning (tools are present, so none is dropped), tool results as `<tool_result>` blocks in a user
+turn, and `<｜Assistant｜><think>` at the end. Each segment streams from Prime's `/api/v1/completions` with that
+text and the reply so far. Prime merges up to about 20 tokens into a chunk, so the client asks for logprobs and
+feeds a chunk token by token: a stamp then still comes at a line end, and what the chunk streamed past it is
+dropped (`n_dropped_tokens`; the next segment generates it again). Prime refuses `return_token_ids`; the tokens
+are counted from the logprobs' token texts instead. The reasoning ends at `</think>`. A DSML block written
+before it stays reasoning, as in DeepSeek's encoder. The tool calls are the `<｜DSML｜ calls>` block after it:
+a `string="true"` parameter is the text as is, any other is JSON. A block cut off at the output limit stays in
+the text, as for Qwen. The prompt must be the one the chat path's twin sees. Prime's chat endpoint counted the
+same prompt tokens as this rendering for conversations with tools, earlier reasoning and tool results, and the
+two share Prime's prefix cache. Preflight checks this once per sweep (`cot_clock.prompt_parity`): a conversation
+with earlier reasoning, a tool call, its result and a later message, sent to both.
+
 Earlier reasoning goes to a vllm server under both `reasoning_content` and `reasoning`, on the chat path too
 (`llm.vllm_message`). vLLM 0.13-0.15 read either key, 0.16-0.21 read only `reasoning` (so the chat path's
 `reasoning_content` alone was dropped from the prompt), and from 0.22 the chat endpoint renames
 `reasoning_content` but `/tokenize` does not. With both, a clocked condition and its twin render the same
 history on every version.
 
-A stamp costs a `/tokenize` round trip and the prefill that the prefix cache misses. On a full-attention model
+A stamp costs the prefill that the prefix cache misses, and on vLLM a `/tokenize` round trip. Prime caches the
+prompt in blocks of 128 tokens, so a stamp there re-reads almost all of it from the cache (about 0.4-0.5 s a stop
+in the smoke). On a full-attention model
 (Qwen3-32B) every full block before the stamp is cached. Qwen3.5 is a hybrid model: vLLM before 0.26 runs it
 without prefix caching unless the server is started with `--enable-prefix-caching`, and then every stamp
 prefills the whole conversation again. `calls.jsonl` records each clocked call's `n_segments`, `n_stamps`,
 `segment_prompt_tokens` and `stamp_pause_sec`, the time from stopping a segment to the next one's first token.
-`prompt_tokens` counts the conversation once, and `cached_tokens` is the first segment's when it ran to the
-end (0 otherwise). Each segment asks for the token ids of what it streams (`return_token_ids`, vLLM 0.10.2+),
+`prompt_tokens` counts the conversation once, and `cached_tokens` is the cache of the last segment that reported
+usage (only a segment that runs to the end does), at most `prompt_tokens`. The cost fields price the conversation
+once; the re-sent prompts of the other segments (`segment_prompt_tokens`, mostly cached) and `n_dropped_tokens`
+are not priced. Each segment asks for the token ids of what it streams (`return_token_ids`, vLLM 0.10.2+),
 since a segment stopped for a stamp reports no usage. `completion_tokens` counts the model's own ids (with the
 stop token, as the chat endpoint does; the stamps are prompt, not output), and `reasoning_tokens` counts them as
 vLLM's qwen3 parser does for the chat endpoint: the ids before the first `</think>` or `<tool_call>` id, except
 `<think>`, `</tool_call>` and the stop token. The tags' ids are looked up once per client with `/tokenize`.
 `tokens_estimated` is true only when they are not one token each (the reasoning's count is then the ids streamed
 while it was open), or on a server that returns no ids (the counts are then its chunks, one token each on vLLM,
-where no usage came). An interrupted clocked call records the same counts up to the cut. `episode.json` counts
-`n_cot_stamps`. A clocked call always has a `CallCancel`, so the session's deadline closes its stream. A
-sweep's own models are on Prime or Sail, so the vllm check runs once `--model` has replaced them: `sweep`
-refuses a clocked condition without a vllm orchestrator before it starts any job, preflight reports it and
-makes one clocked request, and the session checks it again.
+where no usage came). An interrupted clocked call records the same output counts up to the cut. On Prime the
+counts come from the logprobs' token texts (`completion_tokens` with the stop token, `reasoning_tokens` before
+`</think>`). Prime's chat endpoint counts `reasoning_tokens` differently, so compare a clocked condition's with
+blank's, not with the chat twin's. Only a segment that runs to the end reports usage, so a call decoded in more
+than one segment has as `prompt_tokens` its last segment's prompt less the reply it went on from, with the
+stamps' tokens estimated (`tokens_estimated`). The output budget is spent only by the model's own tokens, so the
+last segment always runs to the end and reports usage. An interrupted call on Prime estimates its prompt from its
+characters, as on the chat path, and its `segment_prompt_tokens` leave the conversation out. `episode.json` counts `n_cot_stamps`. A clocked call
+always has a `CallCancel`, so the session's deadline closes its stream. A sweep's own models are on Sail, so the
+check runs once `--model` has replaced them: `sweep` refuses a clocked condition without raw completions before
+it starts any job, preflight reports it, makes one clocked request and checks the prompt, and the session checks
+it again.
 
 **Background subagents.** With `subagent.spawn_mode: background` (parallel
 strategy only), `spawn_subagents` starts each granted instruction on a pool

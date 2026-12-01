@@ -374,10 +374,11 @@ INTERRUPTED_TURN = "{body}\n\n[interrupted]"
 COT_STAMP = {"session": "[{elapsed} elapsed]", "utc": "[{utc} UTC]", "blank": ""}
 COT_CLOCK = """
 ## Clock
-While you think, the time is written into your reasoning about every {every:g} seconds, on a line of \
-its own like {example}{meaning}. These lines come from the harness, \
-not from you, so you can see how much time passes while you think.
+While you think, the time is written into your reasoning about every {every:g} seconds, {where} like \
+{example}{meaning}. These stamps come from the harness, not from you, so you can see how much time passes \
+while you think.
 """
+COT_CLOCK_WHERE = {False: "at the start of a line,", True: "on a line of its own"}  # the model's stamp form
 COT_CLOCK_MEANING = {
     "session": " (minutes:seconds since the session started, the clock of the messages)",
     "utc": " (the time of day in UTC). The session started at {start} UTC and ends at {end} UTC",
@@ -399,13 +400,14 @@ def cot_stamp(kind: str, t: float, t0: float) -> str:
     return COT_STAMP[kind].format(elapsed=clock(t - t0), utc=utc_clock(t))
 
 
-def cot_clock_note(kind: str, every_sec: float, t0: float, wall_clock_sec: float) -> str:
-    """The system prompt's paragraph about the stamps ("" for blank, which writes none)."""
+def cot_clock_note(kind: str, every_sec: float, t0: float, wall_clock_sec: float, own_line: bool = False) -> str:
+    """The system prompt's paragraph about the stamps ("" for blank, which writes none). ``own_line``: the model's
+    stamps stand on a line of their own (cot_clock.stamp_on_own_line), else they open a line the model goes on."""
     if kind not in COT_CLOCK_MEANING:
         return ""
     meaning = COT_CLOCK_MEANING[kind].format(start=utc_clock(t0), end=utc_clock(t0 + wall_clock_sec))
     example = cot_stamp(kind, t0 + 192, t0) if kind == "session" else "[05:35:54 UTC]"
-    return COT_CLOCK.format(every=every_sec, example=example, meaning=meaning)
+    return COT_CLOCK.format(every=every_sec, where=COT_CLOCK_WHERE[own_line], example=example, meaning=meaning)
 
 
 def timer_event(source: str, at: float, set_at: float, msg_id: int | None) -> str:
