@@ -1210,7 +1210,7 @@ def test_cot_clock_sweeps_load():
     for name, cfg in spec.configs.items():
         twin = levels.configs[re.sub(r"_cot_\w+$", "_questions", name)].to_dict()
         mine = cfg.to_dict()
-        assert (mine["interactive"]["cot_clock"], mine["interactive"]["cot_clock_every_sec"]) == (name.rsplit("_", 1)[1], 10)
+        assert (mine["interactive"]["cot_clock"], mine["interactive"]["cot_clock_every_sec"]) == (name.rsplit("_", 1)[1], 5)
         assert twin["interactive"]["cot_clock"] is None
         for d in (mine, twin):
             del d["interactive"]["cot_clock"], d["interactive"]["cot_clock_every_sec"], d["name"]

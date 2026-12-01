@@ -759,7 +759,7 @@ Messages and step notes tell the agent the time between its turns, but a model
 that thinks for minutes reads none of it while it thinks. With
 `interactive.cot_clock`, the harness writes the time into the orchestrator's
 reasoning while the model is still thinking, about every `cot_clock_every_sec`
-(10 s) of reasoning (docs/DESIGN.md, *Clock in the reasoning*). Nothing is
+(10 s by default, 5 s in the sweep) of reasoning (docs/DESIGN.md, *Clock in the reasoning*). Nothing is
 written where the reasoning starts, since the prompt already states the time
 there. It needs raw completions, where the client can stop the reply, add a
 stamp and go on from it: DeepSeek-V4.1-Flash on Prime
