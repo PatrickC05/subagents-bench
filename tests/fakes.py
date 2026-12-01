@@ -205,5 +205,7 @@ def assert_consistent(episode_dir: Path) -> dict[str, Any]:
     assert {t["call_id"] for t in r["timers"] if t["call_id"]} <= call_ids
     if "n_timers" in ep:
         assert ep["n_timers"] == len(r["timers"])
+        assert ep["n_timers_delivered"] == sum(1 for t in r["timers"] if t["outcome"] == "delivered")
+        assert ep["n_timers_fired"] == sum(1 for t in r["timers"] if t["t_fire"] <= t["t_end"])
         assert ep["n_timer_interrupts"] == sum(1 for c in calls if c.get("interrupt_cause") == "timer")
     return r

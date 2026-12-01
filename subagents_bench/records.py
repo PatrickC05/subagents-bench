@@ -345,6 +345,7 @@ class EpisodeRecorder:
                                     n_questions=sum(1 for r in self.records["inbox"] if r["kind"] == "question"),
                                     n_replies=len(self.records["replies"]),
                                     n_timers=len(self.records["timers"]),
+                                    n_timers_fired=sum(1 for t in self.records["timers"] if t["t_fire"] <= t["t_end"]),
                                     n_timers_delivered=sum(1 for t in self.records["timers"]
                                                            if t["outcome"] == "delivered"),
                                     n_timer_interrupts=sum(1 for c in calls if c.get("interrupt_cause") == "timer"))

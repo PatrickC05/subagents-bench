@@ -85,9 +85,10 @@ class Timers:
         with self.cv:
             return min((t.t_fire for t in self._pending), default=None)
 
-    def any_pending(self) -> bool:
+    def any_pending(self, before: float | None = None) -> bool:
+        """A pending timer (``before``: one that fires before then)."""
         with self.cv:
-            return bool(self._pending)
+            return any(before is None or t.t_fire < before for t in self._pending)
 
     def mark_interrupt(self, call_id: str | None, kept_chars: int, now: float) -> None:
         """The fired timers stopped ``call_id``, keeping ``kept_chars`` of its partial output."""

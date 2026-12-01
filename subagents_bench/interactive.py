@@ -101,6 +101,7 @@ POLL_SEC = 0.5  # a wait also wakes this often to notice the stop event
 JOIN_SEC = 30.0  # for the background subagents to unwind after a stop
 ELIDED = "[elided to keep the conversation within its size limit: {n} characters of older tool output]"
 ELIDED_REPORT = "[elided to keep the conversation within its size limit: {n} characters of an older report]"
+ELIDED_PARTIAL = "[elided to keep the conversation within its size limit: {n} characters of an interrupted reply]"
 ELIDE_MIN_CHARS = 200
 ELIDE_TO = 0.75  # elide down to this fraction of max_context_chars, so the prompt prefix changes rarely
 
@@ -132,6 +133,7 @@ class InteractiveOrchestrator(Orchestrator):
         self.deadline_hit = self.idle = False
         self.n_elided = 0
         self.report_bodies: list[str] = []  # delivered report texts, for elision
+        self.partial_turns: list[Message] = []  # assistant turns kept from timer interrupts, for elision
         self.snapshotter: Snapshotter | None = None
         self.in_row = 0  # calls in a row interrupted by a message
         self.timers = Timers(rec, self.cv) if timers else None
@@ -264,7 +266,8 @@ class InteractiveOrchestrator(Orchestrator):
         return self.timers.start(source, delay_sec, msg_id=msg_id, cancel_on=cancel_on, t_set=t_set)
 
     def _timer_pending(self) -> bool:
-        return self.timers is not None and self.timers.any_pending()
+        """A timer that can still reach the model: one firing before the session's deadline."""
+        return self.timers is not None and self.timers.any_pending(before=self.t0 + self.icfg.wall_clock_sec)
 
     def _timer_fired(self, now: float) -> bool:
         return self.timers is not None and self.timers.fired(now)
@@ -283,7 +286,9 @@ class InteractiveOrchestrator(Orchestrator):
             return
         kept = partial_turn(*cancel.streamed(), self.cfg.tools.max_output_chars)
         if kept:
-            self._add(Message("assistant", kept), call_id)
+            turn = Message("assistant", kept)
+            self._add(turn, call_id)
+            self.partial_turns.append(turn)
         self.timers.mark_interrupt(call_id, len(kept or ""), time.time())
 
     def _implicit_wait(self, step: int) -> None:
@@ -549,10 +554,10 @@ class InteractiveOrchestrator(Orchestrator):
     # -- context size ------------------------------------------------------------------------
 
     def _elide(self) -> None:
-        """While the conversation is over its limit, replace, oldest message first, tool outputs and
-        subagent reports with a marker and drop old reasoning (never the task message or the newest
-        message, and never the newest assistant turn's reasoning: Anthropic and Gemini reject a tool
-        loop whose current turn lost its signed thinking or thought signature)."""
+        """While the conversation is over its limit, replace, oldest message first, tool outputs, subagent
+        reports and turns kept from timer interrupts with a marker and drop old reasoning (never the task
+        message or the newest message, and never the newest assistant turn or its reasoning: Anthropic and
+        Gemini reject a tool loop whose current turn lost its signed thinking or thought signature)."""
         limit = self.icfg.max_context_chars
         if limit is None:
             return
@@ -580,6 +585,12 @@ class InteractiveOrchestrator(Orchestrator):
                         m.content = m.content.replace(body, marker, 1)
                         size -= len(body) - len(marker)
                         self.n_elided += 1
+            elif m.role == "assistant" and m is not newest_turn and any(m is t for t in self.partial_turns) \
+                    and len(m.content or "") > ELIDE_MIN_CHARS and not m.content.startswith("[elided"):
+                marker = ELIDED_PARTIAL.format(n=len(m.content))
+                size -= len(m.content) - len(marker)
+                m.content = marker
+                self.n_elided += 1
             elif m.role == "assistant" and m is not newest_turn and (m.reasoning or m.reasoning_details):
                 size -= _reasoning_chars(m)
                 m.reasoning = m.reasoning_details = None

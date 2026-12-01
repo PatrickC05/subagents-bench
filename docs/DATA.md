@@ -366,8 +366,8 @@ Interactive episodes add:
 | `hint_order_seed` | the seed of the subtasks' order: `order_seed` + round - 1 with `vary_order_by_round` (harbor runs) |
 | `n_hints`, `n_hints_delivered` | bug hints scheduled, and delivered before the session ended (questions and status checks not counted) |
 | `n_questions`, `n_replies` | questions scheduled (inbox records of kind `question`), and `reply` calls written |
-| `n_timers`, `n_timers_delivered`, `n_timer_interrupts` | response timers (`timers.jsonl` records), those delivered, and LLM calls a timer interrupted (`interrupt_cause` `timer`); absent in episodes written before they existed |
-| `n_elided_results` | older tool outputs, subagent reports and reasoning replaced or dropped to stay within `max_context_chars` |
+| `n_timers`, `n_timers_fired`, `n_timers_delivered`, `n_timer_interrupts` | response timers (`timers.jsonl` records), those whose time came (`t_fire` <= `t_end`: fired, whether delivered or then cancelled by a reply or the session's end), those delivered, and LLM calls a timer interrupted (`interrupt_cause` `timer`); absent in episodes written before they existed |
+| `n_elided_results` | older tool outputs, subagent reports, turns kept from timer interrupts and reasoning replaced or dropped to stay within `max_context_chars` |
 | `end_kill` | `{ok, n_killed, error}` of killing the commands left running when the session ended (harbor runs only) |
 
 ## Sweep files

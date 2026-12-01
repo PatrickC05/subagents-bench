@@ -171,3 +171,38 @@ def test_message_interrupt_drops_partial_and_records_its_cause(tmp_path):
     msgs = f[ORCH].requests[1]["messages"]
     assert [m.role for m in msgs] == ["user"] and "Request #2" in msgs[0].content  # the partial is dropped
     assert r["timers"] == [] and r["episode"]["n_timers"] == 0 and r["episode"]["n_timer_interrupts"] == 0
+
+
+def test_fired_counts_every_timer_whose_deadline_passed(tmp_path):
+    rec = EpisodeRecorder(tmp_path / "ep", make_config(interactive={}), task_name="task-1")
+    timers = Timers(rec, threading.Condition())
+    now = time.time()
+    timers.start("user", 0.5, msg_id=1, t_set=now)
+    timers.on_reply(1, now + 1)  # fired at +0.5, then a reply came before it was delivered
+    timers.start("user", 5, msg_id=2, t_set=now)
+    timers.on_reply(2, now + 1)  # answered in time
+    timers.start("self", 1, t_set=now)
+    timers.take_fired(now + 2, step=2)
+    ep = rec.finalize("idle")
+    assert (ep["n_timers"], ep["n_timers_fired"], ep["n_timers_delivered"]) == (3, 2, 1)
+
+
+def test_a_timer_past_the_session_end_does_not_keep_it_open(tmp_path):
+    exit_reason, r, f = timer_session(tmp_path, [Reply("All done.")], [{"source": "self", "delay_sec": 1000}])
+    assert exit_reason == "idle" and r["episode"]["wall_clock_sec"] < 1.5  # not the 8 s deadline
+    assert r["timers"][0]["outcome"] == "session_ended"
+
+
+def test_older_partial_turns_are_elided_first(tmp_path):
+    script = [Reply("", [tc("wait")], reasoning="a" * 6000, latency=3.0),
+              Reply("", [tc("wait")], reasoning="b" * 6000, latency=3.0), Reply("")]
+    exit_reason, r, f = timer_session(tmp_path, script, [{"source": "self", "delay_sec": 0.3},
+                                                         {"source": "user", "delay_sec": 1.2}],
+                                      interactive={"max_context_chars": 10000}, tools={"max_output_chars": 8000})
+    msgs = f[ORCH].requests[2]["messages"]
+    assert [m.role for m in msgs] == ["user", "assistant", "user", "assistant", "user"]
+    assert msgs[1].content == "[elided to keep the conversation within its size limit: 6015 characters of an " \
+                              "interrupted reply]"
+    assert msgs[3].content == "b" * 6000 + "\n\n[interrupted]"  # the newest turn stays whole
+    assert r["episode"]["n_elided_results"] == 1
+    assert any(x["content"] == "a" * 6000 + "\n\n[interrupted]" for x in r["transcript"])  # the record keeps it

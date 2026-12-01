@@ -448,21 +448,25 @@ call's id. It is visible text, not `reasoning_content`, for two reasons:
 chat templates (Qwen3, DeepSeek-R1 on vLLM) drop the reasoning of turns
 before the newest user message, and hosted Claude and GPT reject partial
 thinking without its signature. A call stopped before any chunk adds no
-turn. The next step delivers every fired timer with what else is due:
+turn. When the conversation is over `max_context_chars`, older kept turns
+are elided like old tool output: they are replaced with a marker, oldest
+first. The newest assistant turn is never elided. The next step delivers every fired timer with what else is due:
 `[m:ss elapsed] Message from the user (re #3):\nRespond now.` for a user
 timer, and `[m:ss elapsed] Your timer (set at m:ss) went off:\nRespond now.`
 for the model's own (`Your timer for #3 ...` when it names a message).
 
 A timer that fires during a tool waits for the tool to end, like any
 message. A `wait` returns when a timer fires. With `end_when_idle`, a
-session stays open while a timer is pending. A `reply` to a message in a
+session stays open while a timer is pending that fires before the
+deadline. A timer that can never reach the model does not hold it open. A `reply` to a message in a
 timer's `cancel_on` (by default its `msg_id`) cancels it (outcome
 `cancelled`), once the timer has started and if it has not been delivered;
 a timer that fired during the call that replied is cancelled too. Timers
 still pending at the end are recorded as `session_ended`. Each timer writes
 one `timers.jsonl` record when it ends. The interrupted call's
 `calls.jsonl` record carries `interrupt_cause: timer` (a message interrupt:
-`message`). `episode.json` counts `n_timers`, `n_timers_delivered` and
+`message`). `episode.json` counts `n_timers`, `n_timers_fired` (deadlines
+that passed, whether delivered or not), `n_timers_delivered` and
 `n_timer_interrupts`.
 
 **Background subagents.** With `subagent.spawn_mode: background` (parallel
