@@ -355,6 +355,15 @@ def _wire(m: Message) -> list[dict[str, Any]]:
     return [msg]
 
 
+def vllm_message(w: dict[str, Any]) -> dict[str, Any]:
+    """A wire message for a vLLM server: earlier reasoning also under ``reasoning``. vLLM 0.13-0.15 read either key,
+    0.16-0.21 only ``reasoning`` (so ``reasoning_content`` alone was dropped from the prompt), and from 0.22 the
+    chat endpoint renames ``reasoning_content`` but /tokenize does not; both keys render once on every version."""
+    if w.get("reasoning_content") and "reasoning" not in w:
+        return {**w, "reasoning": w["reasoning_content"]}
+    return w
+
+
 def _cached(content: Any) -> Any:
     """Text as one content part carrying a prompt-cache breakpoint (an empty text cannot carry one)."""
     if not isinstance(content, str) or not content:
@@ -388,6 +397,8 @@ class ChatClient:
         prompt-cache breakpoint: Anthropic's models on Prime cache nothing without them, and each call
         reads the prefix the previous call's breakpoint wrote."""
         wire = [w for m in messages for w in _wire(m)]
+        if self.cfg.provider == "vllm":
+            wire = [vllm_message(w) for w in wire]
         system_msg: dict[str, Any] = {"role": "system", "content": system}
         if self.cfg.cache_control:
             system_msg["content"] = _cached(system)

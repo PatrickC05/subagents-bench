@@ -455,6 +455,19 @@ def test_vllm_url_from_config_or_env_and_optional_key(monkeypatch):
     assert str(server.requests[2].url) == "http://other:9/v1/chat/completions"  # the config wins over the env
 
 
+def test_vllm_gets_earlier_reasoning_under_both_keys(monkeypatch):
+    """vLLM 0.16-0.21 read only `reasoning` (and dropped `reasoning_content`); 0.22+ renames reasoning_content on the
+    chat endpoint. A vllm request carries both (as cot_clock's /tokenize request does), the others only one."""
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    history = [Message("user", "hi"), Message("assistant", "", [ToolCall("c1", "bash", {"command": "ls"})], reasoning="R"),
+               Message("tool", tool_results=[ToolResult("c1", "x")])]
+    for provider, keys in (("vllm", {"reasoning", "reasoning_content"}), ("sail", {"reasoning_content"})):
+        server = Server(ok())
+        client(server, provider=provider, model="m").complete("sys", history, [])
+        msg = json.loads(server.requests[0].content)["messages"][2]
+        assert {k for k in msg if k.startswith("reasoning")} == keys and all(msg[k] == "R" for k in keys)
+
+
 def test_prime_and_sail_still_need_their_key(monkeypatch):
     monkeypatch.delenv("PRIME_API_KEY")
     with pytest.raises(ProviderError, match="PRIME_API_KEY is not set"):
