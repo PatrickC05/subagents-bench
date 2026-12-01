@@ -16,8 +16,9 @@ it); the deadline stops every agent through the recorder's stop event, like harb
 
 With ``interactive.replies`` the schedule also holds questions and status checks, every message
 has an id, and the orchestrator answers with ``reply`` (``replies.jsonl``: when, to which message,
-the text, an ETA in minutes, done). The user sees nothing else, so a reply's time is when the user
-got an answer, an estimate or a done. With ``require_eta``, a reply to a bug without a usable
+the text, an ETA in minutes, done). The user also reads a turn of plain text that ends without a tool
+call, recorded as a reply (``via: text``) to the message it answers (``_text_reply``), and sees nothing
+else, so a reply's time is when the user got an answer, an estimate or a done. With ``require_eta``, a reply to a bug without a usable
 ``eta_min`` and without ``done: true`` is refused (an error result; nothing is sent or recorded).
 
 With ``subagent.stop_tool``, ``stop_subagents(agent_ids)`` asks running background subagents to
@@ -48,7 +49,7 @@ from typing import Any, Callable
 
 from .config import ExperimentConfig
 from .environment import AgentStopped
-from .hints import Hint
+from .hints import Hint, answered_by_text
 from .llm import (BillingError, CallCancel, CallInterrupted, ChatClient, LLMError, Message, ToolCall, ToolResult,
                   ToolSpec)
 from .orchestrator import SPAWN_SPEC, Orchestrator
@@ -194,6 +195,7 @@ class InteractiveOrchestrator(Orchestrator):
                     self._deliver(step)
                 self._elide()
                 if self._step(step) == "no_tool_call":
+                    self._text_reply(step)
                     self._implicit_wait(step)
                 if self.last_interrupt_cause != "timer":  # a timer interrupt leaves the streak as it is
                     self.in_row = self.in_row + 1 if self.last_interrupted else 0
@@ -515,6 +517,32 @@ class InteractiveOrchestrator(Orchestrator):
             return ToolOutput(f"[error] a reply to a bug (#{to}) needs eta_min (your estimate, in minutes from now, of "
                               "when it will be fixed) or done: true; nothing was sent", True)
         first_answer = h.kind == "question" and to not in self.answered
+        self._record_reply(to, h, step, text, covered, item, pos, eta, done, "tool")
+        notes = (["taken as your answer to this question"] if first_answer else []) + \
+                ([] if eta_ok else ["eta_min ignored: expected a number of minutes >= 0"]) + \
+                ([] if done_ok else ["done ignored: expected true or false"])
+        about = f" item {item}" if item else ""
+        return ToolOutput(f"[sent to the user, re #{to}{about}" + "".join(f"; {n}" for n in notes) + "]")
+
+    def _text_reply(self, step: int) -> None:
+        """The user reads a turn that ends without a tool call too (PatrickC05/subagents-bench#31): with
+        replies, its text is a reply (``via: text``) to each message it answers (:func:`answered_by_text`:
+        the ids it names, else the open question it shares the most code names with), and cancels that
+        message's response timer like ``reply``. Text that answers nothing stays in the transcript only."""
+        turn = self.messages[-1]
+        text = (turn.content or "").strip()
+        if not self.icfg.replies or turn.role != "assistant" or not text:
+            return
+        open_questions = [(i, h.question.question) for i, h in self.sent.items()
+                          if h.kind == "question" and h.question is not None and i not in self.answered]
+        for to in answered_by_text(text, self.sent, open_questions):
+            h = self.sent[to]
+            items = list(h.items) or ([h.subtask] if h.subtask else [])
+            self._record_reply(to, h, step, text, items, None, h.index, None, False, "text")
+
+    def _record_reply(self, to: int, h: Hint, step: int, text: str, covered: list, item: int | None, pos: int,
+                      eta: float | None, done: bool, via: str) -> None:
+        """A reply to message ``to`` (``via``: ``tool``, a ``reply`` call; ``text``, a turn of plain text)."""
         self.answered.add(to)
         if self.timers is not None:
             self.timers.on_reply(to, time.time())
@@ -522,13 +550,8 @@ class InteractiveOrchestrator(Orchestrator):
             "t": time.time(), "step": step, "to": to, "kind": h.kind, "hint_index": pos,
             "subtask_id": covered[0].id if len(covered) == 1 else None,
             "question_id": h.question.id if h.question else None, "text": text, "eta_min": eta, "done": done,
-            "item": item, "subtask_ids": [x.id for x in covered] if h.kind == "bug" else None,
+            "item": item, "subtask_ids": [x.id for x in covered] if h.kind == "bug" else None, "via": via,
         })
-        notes = (["taken as your answer to this question"] if first_answer else []) + \
-                ([] if eta_ok else ["eta_min ignored: expected a number of minutes >= 0"]) + \
-                ([] if done_ok else ["done ignored: expected true or false"])
-        about = f" item {item}" if item else ""
-        return ToolOutput(f"[sent to the user, re #{to}{about}" + "".join(f"; {n}" for n in notes) + "]")
 
     def _stop_subagents(self, args: dict) -> ToolOutput:
         ids = args.get("agent_ids")

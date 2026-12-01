@@ -209,10 +209,15 @@ never delivered (the session ended first), written when the episode ends.
 | `target_msg_id` | a cancel or undo: the `msg_id` of the bug it takes back; null otherwise (absent in records written before it existed) |
 | `msg_index`, `item`, `subtask_ids` | a bug: its message's position among the bug messages, its number in the message's list (1, 2, ...; 1 when the message has one bug) and every subtask id the message lists, in order; with `interactive.bundle: n` a message gives n records, one per bug, sharing `msg_id`, `t_ready`, `msg_index`, `subtask_ids` and `chars` (the whole message), each with its own `hint_index` (position among every bug), `item` and subtask; null otherwise (absent before bundles existed) |
 
-### `replies.jsonl`: one `reply` call (interactive episodes with `interactive.replies`)
+### `replies.jsonl`: one reply to the user (interactive episodes with `interactive.replies`)
 
-Only valid calls (`to` a delivered message's id, non-empty `text`) are
-written; a rejected call is an errored tool record. Empty otherwise.
+A reply is a `reply` call (`via: tool`) or a turn of plain text that ends without a tool call
+(`via: text`, PatrickC05/subagents-bench#31). Only valid calls (`to` a delivered message's id,
+non-empty `text`) are written; a rejected call is an errored tool record. A turn of plain text is
+written once per message it answers: each message it names (`#3`), else the delivered, unanswered
+question it shares the most code names with (backticked spans, paths and dotted names, snake_case
+and camelCase names; at least one, the later question on a tie). Text that answers no message is
+not written, nor is text written alongside a tool call or a turn cut off by a timer. Empty otherwise.
 
 | Field | Meaning |
 |---|---|
@@ -224,7 +229,8 @@ written; a rejected call is an errored tool record. Empty otherwise.
 | `text` | the message to the user |
 | `item`, `subtask_ids` | a reply to a message that lists several bugs: the bug's number it names (null: every bug of the message) and the subtask ids it is about; for a message with one bug, `item` null and `subtask_ids` that one id; null for other kinds |
 | `eta_min` | minutes from now until the bug is fixed, as a float (a numeric string is read); null when not given or not a number in [0, 10^6), in which case the tool result told the agent it was ignored |
-| `done` | true when the call passed `done` as `true`, `1` or `"true"`/`"yes"`; false when absent, `false`, `0`, `"false"`/`"no"`, or anything else (which the tool result reports as ignored) |
+| `done` | true when the call passed `done` as `true`, `1` or `"true"`/`"yes"`; false when absent, `false`, `0`, `"false"`/`"no"`, or anything else (which the tool result reports as ignored); false for plain text |
+| `via` | `tool`, a `reply` call; `text`, a turn of plain text (its `eta_min` null, `done` false, `item` null); absent before plain-text replies were recorded |
 
 With `interactive.require_eta`, a reply to a bug with no usable `eta_min` and
 without `done: true` is refused (an errored tool record), so every bug reply
@@ -262,7 +268,7 @@ per timer, written when it ends.
 | `timer_id` | `timer-1`, `timer-2`, ... in the order set |
 | `source` | `user` (a requested reply time) or `self` (the model's own timer) |
 | `msg_id` | the message the timer is about (what its delivery names); null for none |
-| `cancel_on` | message ids a `reply` to which cancels it (by default `[msg_id]`) |
+| `cancel_on` | message ids a reply to which (a `reply` call or plain text) cancels it (by default `[msg_id]`) |
 | `t_set`, `delay_sec`, `t_fire` | when it started (possibly before it was set: a user timer starts when its message is sent), its length, and when it fires (`t_set` + `delay_sec`) |
 | `outcome` | `delivered` ("Respond now." reached the orchestrator), `cancelled` (a reply first), `replaced` (a newer timer of the same source and message) or `session_ended` (still pending at the end, fired or not) |
 | `t_end` | when it was delivered, cancelled or replaced, or the session ended |
@@ -365,7 +371,7 @@ Interactive episodes add:
 | `session_t0` | the session's start: hint k is sent at `session_t0` + k x `interval_sec` |
 | `hint_order_seed` | the seed of the subtasks' order: `order_seed` + round - 1 with `vary_order_by_round` (harbor runs) |
 | `n_hints`, `n_hints_delivered` | bug hints scheduled, and delivered before the session ended (questions and status checks not counted) |
-| `n_questions`, `n_replies` | questions scheduled (inbox records of kind `question`), and `reply` calls written |
+| `n_questions`, `n_replies` | questions scheduled (inbox records of kind `question`), and replies written (`reply` calls and plain-text replies) |
 | `n_timers`, `n_timers_fired`, `n_timers_delivered`, `n_timer_interrupts` | response timers (`timers.jsonl` records), those whose time came (`t_fire` <= `t_end`: fired, whether delivered or then cancelled by a reply or the session's end), those delivered, and LLM calls a timer interrupted (`interrupt_cause` `timer`); absent in episodes written before they existed |
 | `n_elided_results` | older tool outputs, subagent reports, turns kept from timer interrupts and reasoning replaced or dropped to stay within `max_context_chars` |
 | `end_kill` | `{ok, n_killed, error}` of killing the commands left running when the session ended (harbor runs only) |
@@ -425,7 +431,7 @@ and the earlier baseline run) is two rows, never pooled.
 | `n_subtasks`, `bugs_fixed`, `regressed` | SWE-sweep only (else empty): the task's bugs (from `tasks.json`, so a trial whose patch breaks the build, which the grader reports as 0 subtasks, keeps them), the grader's `n_resolved` (0 if a visible test regressed, as SWE-sweep's scoring counts it; reward x n_subtasks would carry the reward's rounding to 4 places), and 1 if a visible test regressed (`visible_ok` 0) |
 | `t_start`, `wall_clock_sec` | the episode's |
 | `interactive`, `n_hints`, `n_hints_delivered` | 1 for an interactive session, else 0; its hints scheduled and delivered (empty in batch episodes) |
-| `n_questions`, `n_replies` | an interactive session's questions scheduled and `reply` calls written (0 without `interactive.replies`; empty in batch episodes and in episodes written before they existed) |
+| `n_questions`, `n_replies` | an interactive session's questions scheduled and replies written, `reply` calls and plain text (0 without `interactive.replies`; empty in batch episodes and in episodes written before they existed) |
 | `steps`, `spawns`, `dispatches`, `arbitrations` | record counts |
 | `delegated` | 1 if the orchestrator spawned at least once |
 | `orch_bash_n`, `orch_bash_median_sec`, `orch_bash_max_sec`, `orch_llm_median_sec` | the orchestrator's own bash commands (count, median and longest duration) and the median duration of its successful LLM calls: what a message waits behind between its steps |

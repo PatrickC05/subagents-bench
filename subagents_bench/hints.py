@@ -578,6 +578,45 @@ def cites(text: str, msg_id: int) -> bool:
     return re.search(rf"(?<![\w#])#{msg_id}(?!\w)", text) is not None
 
 
+# Backticked spans; paths and dotted names (a/b.py, x.y); snake_case; camelCase and CamelCase names.
+_CODE_NAME = re.compile(r"`([^`]+)`|([\w-]+(?:[./][\w-]+)+|\w*_\w*|\b[A-Za-z]*[a-z][A-Z]\w*\b)")
+_NAME_PARTS = re.compile(r"[./()\s,=<>\[\]'\"]+")
+_TRIVIAL_PARTS = frozenset({"src", "lib", "py", "js", "ts", "go"})
+
+
+def code_names(text: str) -> set[str]:
+    """The code names in ``text``, lower-cased: backticked spans, paths and dotted names (``a/b.py``,
+    ``x.y``), snake_case and camelCase names, each with its parts of 3+ characters and a path's file
+    name. Prose words are none. They tie a plain-text answer to its question (:func:`answered_by_text`)."""
+    out: set[str] = set()
+    for quoted, bare in _CODE_NAME.findall(text or ""):
+        name = (quoted or bare).strip().strip("()").lower()
+        if len(name) < 3:
+            continue
+        out.add(name)
+        out.update(p for p in _NAME_PARTS.split(name) if len(p) >= 3 and p not in _TRIVIAL_PARTS)
+        if "/" in name:
+            out.add(name.rsplit("/", 1)[1])
+    return out
+
+
+def answered_by_text(text: str, sent: Any, open_questions: list[tuple[int, str]]) -> list[int]:
+    """The messages a turn of plain text answers (PatrickC05/subagents-bench#31): the ids of ``sent`` it
+    names (:func:`cites`), in id order; else the one of ``open_questions`` (``(msg_id, question)`` of the
+    delivered, unanswered questions, in delivery order) that shares the most code names with it
+    (:func:`code_names`), at least one, the later one on a tie; else none."""
+    cited = sorted(i for i in set(sent) if cites(text, i))
+    if cited:
+        return cited
+    mine = code_names(text)
+    best, best_n = None, 0
+    for msg_id, question in open_questions:
+        n = len(mine & code_names(question))
+        if n and n >= best_n:
+            best, best_n = msg_id, n
+    return [] if best is None else [best]
+
+
 def grade_replies(client: Any, inbox: list[dict], replies: list[dict]) -> dict[str, dict[str, Any]]:
     """The judge's verdicts (:func:`judge_answer`) on an episode's replies to its questions, from its
     ``inbox`` and ``replies`` records: ``{"answers": ..., "replies": ..., "elsewhere": ...}``, each

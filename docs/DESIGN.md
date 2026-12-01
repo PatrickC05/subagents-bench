@@ -349,7 +349,11 @@ note after each step is `[m:ss of 60:00 elapsed; subagents running: sub-3
 (2:10), ...; dispatch budget left: D]`. `wait(timeout_sec?)` blocks until a
 hint is due, a report is ready or the timeout passes; a reply without a
 tool call waits the same way (the end of a chat turn), recorded as a `wait`
-tool with `{"implicit": true}`. `timeout_sec` 0 or less checks once,
+tool with `{"implicit": true}`. With `interactive.replies` the user reads that text too: it is a reply
+(`via: text` in `replies.jsonl`) to each message it names (`#3`), else to the
+delivered, unanswered question it shares the most code names with, and it
+cancels that message's response timer like `reply` (PatrickC05/subagents-bench#31;
+models answer in plain text even when told to use `reply`). `timeout_sec` 0 or less checks once,
 numeric strings are read, and anything longer than the session is capped.
 The session ends at `wall_clock_sec` (a timer sets the recorder's stop
 event, every agent unwinds as on harbor's cancel, exit `deadline`) or, with
@@ -458,7 +462,7 @@ for the model's own (`Your timer for #3 ...` when it names a message).
 A timer that fires during a tool waits for the tool to end, like any
 message. A `wait` returns when a timer fires. With `end_when_idle`, a
 session stays open while a timer is pending that fires before the
-deadline. A timer that can never reach the model does not hold it open. A `reply` to a message in a
+deadline. A timer that can never reach the model does not hold it open. A reply (a `reply` call or plain text, see above) to a message in a
 timer's `cancel_on` (by default its `msg_id`) cancels it (outcome
 `cancelled`), once the timer has started and if it has not been delivered;
 a timer that fired during the call that replied is cancelled too. Timers
