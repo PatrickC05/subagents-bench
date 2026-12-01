@@ -539,8 +539,14 @@ without prefix caching unless the server is started with `--enable-prefix-cachin
 prefills the whole conversation again. `calls.jsonl` records each clocked call's `n_segments`, `n_stamps`,
 `segment_prompt_tokens` and `stamp_pause_sec`, the time from stopping a segment to the next one's first token.
 `prompt_tokens` counts the conversation once, and `cached_tokens` is the first segment's when it ran to the
-end (0 otherwise). `completion_tokens` counts the model's own tokens: a segment stopped for a stamp reports no
-usage, so its chunks count, one token each on vLLM, and `tokens_estimated` is true. `episode.json` counts
+end (0 otherwise). Each segment asks for the token ids of what it streams (`return_token_ids`, vLLM 0.10.2+),
+since a segment stopped for a stamp reports no usage. `completion_tokens` counts the model's own ids (with the
+stop token, as the chat endpoint does; the stamps are prompt, not output), and `reasoning_tokens` counts them as
+vLLM's qwen3 parser does for the chat endpoint: the ids before the first `</think>` or `<tool_call>` id, except
+`<think>`, `</tool_call>` and the stop token. The tags' ids are looked up once per client with `/tokenize`.
+`tokens_estimated` is true only when they are not one token each (the reasoning's count is then the ids streamed
+while it was open), or on a server that returns no ids (the counts are then its chunks, one token each on vLLM,
+where no usage came). An interrupted clocked call records the same counts up to the cut. `episode.json` counts
 `n_cot_stamps`. A clocked call always has a `CallCancel`, so the session's deadline closes its stream. A
 sweep's own models are on Prime or Sail, so the vllm check runs once `--model` has replaced them: `sweep`
 refuses a clocked condition without a vllm orchestrator before it starts any job, preflight reports it and

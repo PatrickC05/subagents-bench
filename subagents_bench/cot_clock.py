@@ -21,7 +21,9 @@ nothing: the control for the stamps.
 Each segment's text is tokenized again for the next one (``/tokenize``), so a stamp also costs that round trip and
 the prefill of what the cache misses: ``stamp_pause_sec`` records the time from stopping a segment to the next
 one's first token. Every request of the call follows the chat path's retry rules; a segment that fails goes on
-from the text it streamed.
+from the text it streamed. A segment stopped for a stamp reports no usage, so each segment asks for the token ids
+it streams (``return_token_ids``): the call's completion and reasoning tokens are counted from them, as the chat
+endpoint counts them (:meth:`_Reply.count`).
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ from .llm import (BACKOFF_BASE_SEC, BACKOFF_MAX_SEC, CallCancel, CallInterrupted
                   ProviderError, ToolCall, ToolSpec, _classify, _parse_arguments, _Retry, _Slot, _wire, chat_url,
                   vllm_message)
 
-THINK_OPEN, THINK_CLOSE, TOOL_OPEN = "<think>", "</think>", "<tool_call>"
+THINK_OPEN, THINK_CLOSE, TOOL_OPEN, TOOL_CLOSE = "<think>", "</think>", "<tool_call>", "</tool_call>"
 LINE_WAIT_SEC = 3.0  # a due stamp waits this long for the model to end its line, then is written mid-line
 TAIL_TOKENS = 16  # the prompt's last tokens, read back to see whether the template opened the reasoning
 
@@ -71,10 +73,11 @@ class _Reply:
     ``CallCancel.acc``: ``reasoning`` and ``text`` for ``partial()`` and ``streamed()``, and a slot in
     ``slots`` once a tool call starts streaming, for ``in_tool_call``."""
 
-    def __init__(self, clock: CotClock, tail: str):
+    def __init__(self, clock: CotClock, tail: str, tags: tuple[frozenset[int], frozenset[int]] | None = None):
         """``tail``: the end of the rendered prompt. A template that opens the reasoning (Qwen3.5) leaves it open;
-        one that closes it (thinking off) leaves no reasoning to write into; otherwise it is opened here."""
-        self.clock = clock
+        one that closes it (thinking off) leaves no reasoning to write into; otherwise it is opened here.
+        ``tags``: the token ids that end the reasoning and those that never count in it (:func:`_tag_ids`)."""
+        self.clock, self.tags = clock, tags
         tail = tail.rstrip()
         self.gen = "" if tail.endswith((THINK_OPEN, THINK_CLOSE)) else f"{THINK_OPEN}\n"
         self.head = len(self.gen)  # characters of gen before the reasoning
@@ -89,6 +92,10 @@ class _Reply:
         self.n_chunks = self.n_reasoning_chunks = 0
         self.n_stamps = self.n_segments = self.segment_prompt_tokens = 0
         self.stamp_pause_sec = 0.0
+        # the model's own tokens, from the token ids each chunk carries (return_token_ids)
+        self.n_tokens = self.n_reasoning_tokens = 0
+        self.ids_ended = False  # an id that ends the reasoning has streamed
+        self.ids_missing = False  # a chunk came without token ids (a server before return_token_ids)
 
     @property
     def reasoning(self) -> list[str]:
@@ -115,6 +122,38 @@ class _Reply:
             after = self.gen[self.text_from:]
             if "<tool_call>" in after or "<function=" in after:
                 self.slots[0] = _Slot(name="tool_call")
+
+    def count(self, ids: list[int], stop: bool) -> None:
+        """Count a chunk's token ids (after :meth:`feed` has its text). The reasoning's are counted as vLLM's
+        qwen3 parser counts the chat endpoint's ``reasoning_tokens``: the ids before the first one that ends the
+        reasoning (``</think>``, ``<tool_call>``), except ``<think>``, ``</tool_call>`` and the stop token that
+        ends a reply (``stop``: the chunk's last id). Without the tags' ids, the ids of the chunks that left the
+        reasoning open (an estimate)."""
+        self.n_tokens += len(ids)
+        n = len(ids) - 1 if stop and ids else len(ids)
+        if self.tags is None:
+            if self.close_at is None:
+                self.n_reasoning_tokens += n
+        else:
+            ends, skip = self.tags
+            for t in ids[:n]:
+                if self.ids_ended:
+                    break
+                if t in ends:
+                    self.ids_ended = True
+                elif t not in skip:
+                    self.n_reasoning_tokens += 1
+        if not self.ids_missing:  # what an interrupted call records (records.EpisodeRecorder._interrupted)
+            self.usage["completion_tokens"] = self.n_tokens
+            if self.tags is not None:
+                self.usage["completion_tokens_details"] = {"reasoning_tokens": self.n_reasoning_tokens}
+
+    def no_ids(self) -> None:
+        """A chunk came without token ids: the counts are the chunks' (one token each on vLLM), estimates."""
+        if not self.ids_missing:
+            self.ids_missing = True
+            self.usage.pop("completion_tokens", None)
+            self.usage.pop("completion_tokens_details", None)
 
     def stamp(self, now: float) -> None:
         """Write the stamp for ``now`` on a line of its own, while the reasoning is open (nothing for blank)."""
@@ -210,6 +249,19 @@ def _post(client: Any, url: str, body: dict[str, Any], headers: dict[str, str],
         raise _Retry(f"{url}: unparseable JSON: {e}", resp.status_code) from None
 
 
+def _tag_ids(client: Any, root: str, headers: dict[str, str], cancel: CallCancel | None,
+             retries: _Retries) -> tuple[frozenset[int], frozenset[int]] | None:
+    """(the ids that end the reasoning, the ids that never count in it) when ``</think>``, ``<tool_call>``,
+    ``<think>`` and ``</tool_call>`` are one token each, as in Qwen3 and Qwen3.5; else None. Looked up once per
+    client."""
+    if not hasattr(client, "_cot_tag_ids"):
+        body = {"model": client.cfg.model, "prompt": THINK_CLOSE + TOOL_OPEN + THINK_OPEN + TOOL_CLOSE,
+                "add_special_tokens": False}
+        ids = retries.run(lambda: _post(client, f"{root}/tokenize", body, headers, cancel))["tokens"]
+        client._cot_tag_ids = (frozenset(ids[:2]), frozenset(ids[2:])) if len(ids) == 4 else None
+    return client._cot_tag_ids
+
+
 def _tool_specs(tools: list[ToolSpec]) -> list[dict[str, Any]]:
     return [{"type": "function", "function": {"name": t.name, "description": t.description,
                                               "parameters": t.parameters}} for t in tools]
@@ -235,7 +287,7 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
     prompt = retries.run(lambda: _post(client, f"{root}/tokenize", chat, headers, cancel))["tokens"]
     tail = retries.run(lambda: _post(client, f"{root}/detokenize", {"model": cfg.model, "tokens": prompt[-TAIL_TOKENS:]},
                                      headers, cancel))["prompt"]
-    reply = _Reply(clock, tail)
+    reply = _Reply(clock, tail, _tag_ids(client, root, headers, cancel, retries))
     reply.usage = {"prompt_tokens": len(prompt)}  # an interrupted call's prompt is known; its output is estimated
     if cancel is not None:
         cancel.acc, cancel.n_attempts = reply, retries.n_attempts
@@ -251,7 +303,7 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
         if left <= 0:
             return "length"
         body = {"model": cfg.model, "prompt": prompt + cont, "max_tokens": left, "temperature": cfg.temperature,
-                "stream": True, "stream_options": {"include_usage": True}}
+                "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True}
         reply.n_segments += 1
         reply.segment_prompt_tokens += len(prompt) + len(cont)
         return _segment(client, completions_url, body, headers, cancel, reply, state)
@@ -265,13 +317,17 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
     reasoning = reply.reasoning[0].strip("\n")
     after = reply.text[0].replace(THINK_CLOSE, "") if reply.text else ""  # a second </think> is dropped, as vLLM does
     text, calls = parse_tool_calls(after, tools, cut_off=state["finish"] == "length")
+    if reply.ids_missing:  # a server without return_token_ids: one token a chunk where no usage came
+        completion, reasoning_tokens, estimated = state["completion"], reply.n_reasoning_chunks, True
+    else:
+        completion, reasoning_tokens, estimated = reply.n_tokens, reply.n_reasoning_tokens, reply.tags is None
     return LLMResponse(
         text=text, tool_calls=calls, finish_reason="tool_calls" if calls else state["finish"], reasoning=reasoning,
-        prompt_tokens=len(prompt), cached_tokens=state["cached"], completion_tokens=state["completion"],
-        reasoning_tokens=None, t_start=t_start, t_first_chunk=state["t_first"], t_end=time.time(),
+        prompt_tokens=len(prompt), cached_tokens=state["cached"], completion_tokens=completion,
+        reasoning_tokens=reasoning_tokens, t_start=t_start, t_first_chunk=state["t_first"], t_end=time.time(),
         n_attempts=retries.n_attempts, backoff_sec=retries.backoff, n_chunks=reply.n_chunks,
         n_segments=reply.n_segments, n_stamps=reply.n_stamps, segment_prompt_tokens=reply.segment_prompt_tokens,
-        stamp_pause_sec=reply.stamp_pause_sec, tokens_estimated=state["estimated"],
+        stamp_pause_sec=reply.stamp_pause_sec, tokens_estimated=estimated,
     )
 
 
@@ -313,6 +369,11 @@ def _segment(client: Any, url: str, body: dict[str, Any], headers: dict[str, str
                             reply.feed(choice["text"], reply.clock.now())
                             chunks += 1
                             carried = True
+                        ids = choice.get("token_ids")
+                        if isinstance(ids, list):  # also on a chunk without text (a character still incomplete)
+                            reply.count(ids, stop=choice.get("finish_reason") == "stop")
+                        elif choice.get("text"):
+                            reply.no_ids()
                         finish = choice.get("finish_reason") or finish
                 if carried:
                     last = now

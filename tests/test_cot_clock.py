@@ -47,11 +47,12 @@ def no_vllm_env(monkeypatch):
 
 
 class Stream(httpx.SyncByteStream):
-    """One /v1/completions segment: the model's text from where the server is, a character (token) per event;
-    every character moves the clock by ``dt`` before the client reads it."""
+    """One /v1/completions segment: the model's text from where the server is, a token per event (a character,
+    or a whole tag when the server's tags are one token each); every token moves the clock by ``dt`` before the
+    client reads it. With ``return_token_ids``, each event carries its ids, and the last one the stop token."""
 
-    def __init__(self, server: "FakeVLLM", max_tokens: int):
-        self.server, self.max_tokens = server, max_tokens
+    def __init__(self, server: "FakeVLLM", max_tokens: int, want_ids: bool):
+        self.server, self.max_tokens, self.want_ids = server, max_tokens, want_ids and server.ids
 
     def __iter__(self):
         s, n = self.server, 0
@@ -61,14 +62,37 @@ class Stream(httpx.SyncByteStream):
             if s.fail_at is not None and s.pos == s.fail_at:
                 s.fail_at = None
                 raise httpx.ReadError("connection reset by peer")
-            c = s.out[s.pos]
-            s.pos += 1
+            tag = next((t for t in TAG_IDS if s.atomic and s.out.startswith(t, s.pos)), None)
+            c = tag or s.out[s.pos]
+            s.pos += len(c)
             n += 1
             s.t[0] += s.dt
-            yield event({"choices": [{"index": 0, "text": c, "finish_reason": None}]})
-        yield event({"choices": [{"index": 0, "text": "", "finish_reason": "stop" if s.pos >= len(s.out) else "length"}]})
-        yield event({"choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": n}})
+            yield event({"choices": [{"index": 0, "text": c, "finish_reason": None,
+                                      **({"token_ids": tokenize(c, s.atomic)} if self.want_ids else {})}]})
+        stop = s.pos >= len(s.out)
+        yield event({"choices": [{"index": 0, "text": "", "finish_reason": "stop" if stop else "length",
+                                  **({"token_ids": [EOS] if stop else []} if self.want_ids else {})}]})
+        yield event({"choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": n + stop}})
         yield b"data: [DONE]\n\n"
+
+
+TAG_IDS = {"<think>": 0x110001, "</think>": 0x110002, "<tool_call>": 0x110003, "</tool_call>": 0x110004}
+EOS = 0x110000  # <|im_end|>: in a stop's token ids, never in the text
+
+
+def tokenize(text: str, atomic: bool = False) -> list[int]:
+    """One token a character; with ``atomic``, each tag is one token, as in Qwen3's and Qwen3.5's tokenizers."""
+    ids, i = [], 0
+    while i < len(text):
+        tag = next((t for t in TAG_IDS if atomic and text.startswith(t, i)), None)
+        ids.append(TAG_IDS[tag] if tag else ord(text[i]))
+        i += len(tag) if tag else 1
+    return ids
+
+
+def detokenize(ids: list[int]) -> str:
+    names = {v: k for k, v in TAG_IDS.items()} | {EOS: ""}
+    return "".join(names.get(t) or chr(t) for t in ids)
 
 
 def event(e: dict) -> bytes:
@@ -80,8 +104,11 @@ class FakeVLLM:
     the reasoning (Qwen3.5) or not (Qwen3: the model writes ``<think>`` itself, so ``out`` starts with it)."""
 
     def __init__(self, out: str, opens: bool = True, dt: float = 0.25, fail_at: int | None = None, sleep: float = 0.0,
-                 prefill: float = 0.0):
+                 prefill: float = 0.0, atomic: bool = False, ids: bool = True):
+        """``atomic``: each tag is one token (Qwen's tokenizers); ``ids``: the server returns token ids when
+        asked (vLLM 0.28's return_token_ids)."""
         self.out, self.opens, self.dt, self.fail_at, self.sleep, self.prefill = out, opens, dt, fail_at, sleep, prefill
+        self.atomic, self.ids = atomic, ids
         self.t = [T0]
         self.pos = 0
         self.rendered = ""
@@ -103,18 +130,19 @@ class FakeVLLM:
             else:
                 text = body["prompt"]
                 assert body["add_special_tokens"] is False
-            return httpx.Response(200, json={"tokens": [ord(c) for c in text], "count": len(text)})
+            tokens = tokenize(text, self.atomic)
+            return httpx.Response(200, json={"tokens": tokens, "count": len(tokens)})
         if path == "/detokenize":
-            return httpx.Response(200, json={"prompt": "".join(map(chr, body["tokens"]))})
+            return httpx.Response(200, json={"prompt": detokenize(body["tokens"])})
         assert path == "/v1/completions", path
-        text = "".join(map(chr, body["prompt"]))
+        text = detokenize(body["prompt"])
         assert text.startswith(self.rendered)
         cont = text[len(self.rendered):]
         if self.pos == 0 and cont.startswith("<think>\n") and self.out.startswith("<think>\n"):
             self.pos = len("<think>\n")  # the client opened the reasoning itself: the model goes on after it
         self.continuations.append(cont)
         self.bodies.append(body)
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream(self, body["max_tokens"]))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream(self, body["max_tokens"], bool(body.get("return_token_ids"))))
 
 
 class NoSleepRng:
@@ -160,9 +188,41 @@ def test_stamps_go_into_the_reasoning_at_line_ends_and_the_tool_call_is_parsed()
     assert len(set(lens)) == 1 and lens[0] == len(server.rendered) + 4000
     assert r.prompt_tokens == len(server.rendered)
     assert r.segment_prompt_tokens == sum(len(b["prompt"]) for b in server.bodies)
-    assert r.completion_tokens == len(out) and r.tokens_estimated  # stopped segments: one token a chunk
-    assert r.reasoning_tokens is None and r.stamp_pause_sec >= 0
+    # every chunk carries its token ids: the model's own tokens and the stop token, without the stamps
+    assert r.completion_tokens == len(out) + 1 and r.stamp_pause_sec >= 0
+    # this server's tags are several tokens, so the reasoning's count is an estimate: the tokens streamed while it
+    # was open, the closing tag's first seven characters included
+    assert r.tokens_estimated and r.reasoning_tokens == len(LINES) + len("</think>") - 1
     assert r.t_start <= r.t_first_chunk <= r.t_end
+
+
+def test_tokens_are_counted_from_the_token_ids_as_the_chat_endpoint_counts_them():
+    """With Qwen's tags one token each: reasoning_tokens counts the model's tokens before </think> (vLLM's qwen3
+    parser), completion_tokens all of them with the stop token, and neither the stamps nor the prompt's
+    <think>: exact, also across segments stopped for a stamp, which report no usage."""
+    out = LINES + "</think>\n\n" + HERMES
+    server = FakeVLLM(out, atomic=True)
+    r = make_client(server).complete("SYS", [Message("user", "Fix #1.")], [BASH], clock=session_clock(server))
+    assert r.n_segments == 9 and all(b["return_token_ids"] is True for b in server.bodies)
+    assert r.reasoning_tokens == len(LINES)
+    assert r.completion_tokens == len(tokenize(out, atomic=True)) + 1 and not r.tokens_estimated
+    assert r.tool_calls[0].name == "bash"
+
+
+def test_a_tool_call_before_the_closing_tag_ends_the_reasoning_count():
+    server = FakeVLLM("Plan: list it.\n" + HERMES + "\n</think>\n\nok", atomic=True, dt=0.1)
+    r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server))
+    assert r.reasoning_tokens == len("Plan: list it.\n") and not r.tokens_estimated
+
+
+def test_without_token_ids_the_counts_are_estimates():
+    """A server before return_token_ids: the segments stopped for a stamp count one token a chunk, the last one
+    its usage, and the reasoning one token a chunk streamed while it was open."""
+    out = LINES + "</think>\n\n" + HERMES
+    server = FakeVLLM(out, atomic=True, ids=False)
+    r = make_client(server).complete("SYS", [Message("user", "Fix #1.")], [BASH], clock=session_clock(server))
+    tokens = len(tokenize(out, atomic=True))
+    assert r.tokens_estimated and r.completion_tokens == tokens + 1 and r.reasoning_tokens == len(LINES)
 
 
 def test_qwen3_template_the_reasoning_is_opened_here_and_utc_stamps():
@@ -470,7 +530,7 @@ class SessionVLLM(FakeVLLM):
     """One scripted output per orchestrator call (each chat render starts the next; then empty replies)."""
 
     def __init__(self, outs: list[str], sleep: float = 0.005):
-        super().__init__("", dt=0.0, sleep=sleep)
+        super().__init__("", dt=0.0, sleep=sleep, atomic=True)
         self.outs = list(outs)
         self.calls: list[str] = []
 
@@ -523,6 +583,8 @@ def test_a_timer_interrupt_keeps_the_stamped_reasoning(tmp_path):
     assert exit_reason == "idle" and server.calls[0] == long
     stopped = next(c for c in r["calls"] if c.get("interrupt_cause") == "timer")
     assert stopped["n_stamps"] >= 1 and stopped["n_segments"] >= 1 and stopped["n_attempts"] == 1
+    # the streamed token ids give the interrupted call's tokens exactly: all of them reasoning, no stamps
+    assert stopped["reasoning_tokens"] == stopped["completion_tokens"] > 0 and not stopped["tokens_estimated"]
     kept = next(t for t in r["transcript"] if t["msg_role"] == "assistant" and t["call_id"] == stopped["call_id"])
     assert kept["content"].startswith("[0:00 elapsed]\nThinking about m0.") and kept["content"].endswith("[interrupted]")
     assert len(r["replies"]) == 1 and r["timers"][0]["outcome"] == "delivered"
