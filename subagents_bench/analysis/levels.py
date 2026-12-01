@@ -4,7 +4,9 @@ main numbers (ETA on time, questions answered, urgency).
 **Levels.** Parsed from the condition name: ``<setting>_baseline`` is L0 (bugs only), ``_eta`` L1
 (+ status checks), ``_questions`` L2 (+ questions about the code), ``_urgent`` L3 (+ an urgent
 bug); the setting is the rest (``single``, ``manager_background``, ``background_hinted``,
-``manager_available``, ``manager_owner``). Other
+``manager_available``, ``manager_owner``). A clock-in-the-reasoning condition
+(``<setting>_cot_<clock>``, swe_interactive_cot_clock: final_levels' L2 with ``interactive.cot_clock``) is
+L2, and its setting names the clock (``background_hinted (session clock)``), so each clock has its own row. Other
 conditions have neither and are left out of ``urgency.csv`` and ``levels.csv``. Everything groups
 by sweep too, so two runs of a level in different sweeps (the two baselines) never pool. Times
 are seconds after the message was sent unless named ``*_session_sec``.
@@ -91,6 +93,7 @@ from .stats import cluster_bootstrap
 
 LEVELS = {"baseline": "L0", "eta": "L1", "questions": "L2", "urgent": "L3"}
 LEVEL_RE = re.compile(rf"^(?P<setting>.+)_(?P<suffix>{'|'.join(LEVELS)})$")
+CLOCK_RE = re.compile(r"^(?P<setting>.+)_cot_(?P<clock>session|utc|blank)$")  # the clock sweep's L2 conditions
 SETTINGS = ("single", "manager_background", "background_hinted", "manager_available", "manager_owner", "dispatcher_hinted")
 THRESHOLDS = (30, 60, 120, 300)
 URGENT_WITHIN = (240, 480)
@@ -108,9 +111,13 @@ U_NUMBERS = ("urgent_win_rate", "urgent_win_rate_lo", "urgent_win_rate_hi", "urg
 
 
 def setting_level(condition: str | None) -> tuple[str | None, str | None]:
-    """(setting, level) of a levels condition name, else (None, None)."""
+    """(setting, level) of a levels condition name, else (None, None). A clock condition is L2, its setting
+    named with the clock."""
     m = LEVEL_RE.match(condition or "")
-    return (m["setting"], LEVELS[m["suffix"]]) if m else (None, None)
+    if m:
+        return m["setting"], LEVELS[m["suffix"]]
+    m = CLOCK_RE.match(condition or "")
+    return (f"{m['setting']} ({m['clock']} clock)", "L2") if m else (None, None)
 
 
 # --- questions ---------------------------------------------------------------------------------------
