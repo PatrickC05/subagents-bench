@@ -491,6 +491,61 @@ for the same message, or for none, replaces the earlier one. Its result
 says when the timer goes off. Bad arguments are refused with an error, and
 no timer is set.
 
+**Clock in the reasoning.** Harnesses give the model the time between turns: here, the `[m:ss elapsed]` headers
+of the messages and the note after each step. A model that thinks for minutes reads none of it while it thinks.
+With `interactive.cot_clock` (a vllm orchestrator that thinks, such as Qwen3 or Qwen3.5), the harness writes
+the time into the orchestrator's reasoning while the model is still thinking: when the reasoning starts and
+about every `cot_clock_every_sec` (default 10 s) of generation after, each stamp on a line of its own. The
+clock is `session` (`[3:12 elapsed]`, the time since the session started, the clock of the messages) or `utc`
+(`[05:35:54 UTC]`). A paragraph at the end of the system prompt says the stamps come from the harness, and with
+`utc` gives the session's start and end in UTC. `blank` decodes the same way and writes nothing, with the
+twin's prompt: the control that separates the stamps from the decoding.
+
+A request cannot take new text while it generates, so `subagents_bench/cot_clock.py` decodes the reply in
+segments. The prompt is the conversation rendered by the server's own chat template: `/tokenize` with the
+messages and tools, as `/v1/chat/completions` would render them. Each segment streams from `/v1/completions`
+with the prompt's token ids followed by the reply so far, tokenized again. A template that ends with `<think>`
+(Qwen3.5) opens the reasoning; otherwise the client opens it (Qwen3). Once a stamp is due, the segment stops at
+the next line end, or `LINE_WAIT_SEC` (3 s) later mid-line, never inside a tag that is still streaming.
+Closing the stream makes vLLM abort the request. The next segment starts with the stamp appended, so the model
+reads the time and goes on thinking. The interval counts from the next segment's first token, so a slow
+restart (a cold cache, a busy server) never shortens a segment. The reasoning ends at `</think>`, or at a
+`<tool_call>` written before it (Qwen3.5 does this; vLLM's qwen3 parser takes it as the end too), and the
+segment then runs to the end. Each segment's `max_tokens` is what is left of `max_output_tokens` after the
+reply so far, stamps included, so the prompt plus `max_tokens` stays what one request would have. Every request
+of the call follows the chat path's retry rules. A segment that fails goes on from what it streamed rather
+than starting again.
+
+Without the chat endpoint, the client parses the reply itself. The reasoning is what comes before its end, and
+a second `</think>` after it is dropped, as vLLM drops it. The tool calls are the `<tool_call>` blocks after it,
+in Qwen3's JSON (vLLM's `hermes` parser; read first when a block starts with `{`) or Qwen3.5's
+`<function=NAME><parameter=KEY>` form (`qwen3_coder`), also without the wrapper. Parameter values are typed by
+the tool's schema the way vLLM's parser types them: the first of null, integer, number, boolean, object, array
+and string that the schema allows and the text converts to. A block that is not a call (bad JSON, no name)
+stays in the text, and so does a last block cut off at the output limit: it does not run with its arguments
+cut short, and with no other call the reply's `finish_reason` stays `length`. Once `<tool_call>` streams,
+`CallCancel.in_tool_call` is true, so a response timer lets the call act. A timer interrupt keeps the partial
+reply, stamps included, as a visible turn ending in `[interrupted]`; a message interrupt drops it, as before.
+
+Earlier reasoning goes to a vllm server under both `reasoning_content` and `reasoning`, on the chat path too
+(`llm.vllm_message`). vLLM 0.13-0.15 read either key, 0.16-0.21 read only `reasoning` (so the chat path's
+`reasoning_content` alone was dropped from the prompt), and from 0.22 the chat endpoint renames
+`reasoning_content` but `/tokenize` does not. With both, a clocked condition and its twin render the same
+history on every version.
+
+A stamp costs a `/tokenize` round trip and the prefill that the prefix cache misses. On a full-attention model
+(Qwen3-32B) every full block before the stamp is cached. Qwen3.5 is a hybrid model: vLLM before 0.26 runs it
+without prefix caching unless the server is started with `--enable-prefix-caching`, and then every stamp
+prefills the whole conversation again. `calls.jsonl` records each clocked call's `n_segments`, `n_stamps`,
+`segment_prompt_tokens` and `stamp_pause_sec`, the time from stopping a segment to the next one's first token.
+`prompt_tokens` counts the conversation once, and `cached_tokens` is the first segment's when it ran to the
+end (0 otherwise). `completion_tokens` counts the model's own tokens: a segment stopped for a stamp reports no
+usage, so its chunks count, one token each on vLLM, and `tokens_estimated` is true. `episode.json` counts
+`n_cot_stamps`. A clocked call always has a `CallCancel`, so the session's deadline closes its stream. A
+sweep's own models are on Prime or Sail, so the vllm check runs once `--model` has replaced them: `sweep`
+refuses a clocked condition without a vllm orchestrator before it starts any job, preflight reports it and
+makes one clocked request, and the session checks it again.
+
 **Background subagents.** With `subagent.spawn_mode: background` (parallel
 strategy only), `spawn_subagents` starts each granted instruction on a pool
 of `max_concurrent` threads and returns at once, naming the subagents;

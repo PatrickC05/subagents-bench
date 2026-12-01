@@ -753,6 +753,39 @@ scripts/run_experiment.sh configs/sweeps/swe_interactive_timer.yaml --model conf
 `grade-answers` still judges the answers with the sweep's own model, which
 needs `SAIL_API_KEY`.
 
+### Clock in the reasoning
+
+Messages and step notes tell the agent the time between its turns, but a model
+that thinks for minutes reads none of it while it thinks. With
+`interactive.cot_clock`, the harness writes the time into the orchestrator's
+reasoning while the model is still thinking: when the reasoning starts and
+about every `cot_clock_every_sec` (10 s) after, each stamp on a line of its own
+(docs/DESIGN.md, *Clock in the reasoning*). It needs a vLLM model: the reply is
+decoded in segments through `/tokenize` and `/v1/completions`, with a stamp
+between them.
+
+| `interactive.cot_clock` | The stamp |
+|---|---|
+| `session` | `[3:12 elapsed]`: the time since the session started, the clock of the messages |
+| `utc` | `[05:35:54 UTC]`: the system prompt gives the session's start and end in UTC |
+| `blank` | none: the same segments, as the control for the stamps |
+
+`configs/sweeps/swe_interactive_cot_clock.yaml` runs final_levels' L2 sessions
+for background_hinted, manager_background and manager_owner with each clock
+(9 jobs, 54 sessions). Each condition's twin without the clock is
+final_levels' `*_questions`, run with the same `--model`.
+`swe_interactive_cot_clock_smoke.yaml` is a 4-minute smoke on click. Each
+clocked call records `n_stamps`, `n_segments` and `stamp_pause_sec` (what the
+stamps cost) in `calls.jsonl`. Each stamp starts a new request, which reuses
+the prefix cache. Qwen3.5 is a hybrid model, and vLLM before 0.26 serves it
+without prefix caching unless `vllm serve` gets `--enable-prefix-caching`.
+
+```bash
+export VLLM_BASE_URL=http://<gpu-node>:8000/v1
+mkdir -p jobs/swe_interactive_cot_clock/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_clock/hints/
+scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_clock.yaml --model configs/vllm/models/qwen3.5-9b.yaml --jobs-at-once 6
+```
+
 ### Models: the same sweeps on Prime Inference
 
 The DeepSeek runs used Sail, which serves few of the models issue #23 compares;

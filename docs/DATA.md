@@ -90,9 +90,10 @@ still unwinding after harbor's cancel) are dropped.
 | `one_call_retry` | the reply came from a retry that asked for exactly one tool call, after a stream error once a tool call had started (Sail's Gemma-4 parsing of several tool calls in one reply; docs/DESIGN.md) |
 | `error` | null; `cancelled` (the episode stopped during the call); `interrupted` (`interactive.interrupt`: a user message aborted the orchestrator's call; not a failure); else `<ErrorClass>: <message>` (`ProviderError`, `BillingError`, `ContextLengthError`, ...) |
 | `n_chunks` | stream chunks carrying content, reasoning or a tool call (Sail: about 16 tokens each); null for a failed call |
-| `tokens_estimated` | the token counts are estimates: an interrupted call whose stream ended before the provider's usage chunk (docs/DESIGN.md, *Interrupts*); false otherwise |
+| `tokens_estimated` | the token counts are estimates: an interrupted call whose stream ended before the provider's usage chunk (docs/DESIGN.md, *Interrupts*), or a call with the clock in the reasoning that had a segment stopped for a stamp (its tokens are its chunks, one token each on vLLM); false otherwise |
 | `partial_text_chars`, `partial_reasoning_chars`, `prompt_chars` | interrupted calls only: the characters of text and reasoning streamed before the abort (dropped from the conversation after a message interrupt; kept after a timer interrupt, see `timers.jsonl`'s `kept_chars`), and of the request (the prompt estimate's basis) |
 | `interrupt_cause` | interrupted calls only: `message` (`interactive.interrupt`) or `timer` (a response timer fired: docs/DESIGN.md, *Response timers*); absent in records written before it existed |
+| `n_segments`, `n_stamps`, `segment_prompt_tokens`, `stamp_pause_sec` | calls with the clock in the reasoning only (`interactive.cot_clock`; docs/DESIGN.md, *Clock in the reasoning*): the `/v1/completions` requests the reply was decoded in, the stamps written into its reasoning (0 for `blank`), the prompt tokens of all of them (the prefill work; `prompt_tokens` is the conversation, once), and the seconds from stopping a segment to the next one's first token (the stamps' cost). Such a call's `completion_tokens` are the model's own tokens (stamps excluded), its `cached_tokens` the first segment's when it ran to the end (0 otherwise), and `reasoning_tokens` is null; absent for other calls and in records written before they existed |
 
 ### `tools.jsonl`: one tool call
 
@@ -182,7 +183,7 @@ the subagents still running, dispatch budget left).
 | `call_id` | the LLM call that produced an assistant message, else null |
 | `t` | when it was recorded |
 | `msg_role` | `system`, `user`, `assistant`, `tool` |
-| `content`, `reasoning` | text, and the reasoning the model streamed (sent back on later turns) |
+| `content`, `reasoning` | text, and the reasoning the model streamed (sent back on later turns); with the clock in the reasoning, the reasoning holds the stamps the harness wrote, each on a line of its own (`[3:12 elapsed]` or `[05:35:54 UTC]`) |
 | `tool_calls` | `[{id, name, arguments}]` of an assistant message |
 | `tool_results` | `[{call_id, content, is_error}]` of a tool message (the step note is appended to the last one) |
 
@@ -372,6 +373,7 @@ Interactive episodes add:
 | `hint_order_seed` | the seed of the subtasks' order: `order_seed` + round - 1 with `vary_order_by_round` (harbor runs) |
 | `n_hints`, `n_hints_delivered` | bug hints scheduled, and delivered before the session ended (questions and status checks not counted) |
 | `n_questions`, `n_replies` | questions scheduled (inbox records of kind `question`), and replies written (`reply` calls and plain-text replies) |
+| `n_cot_stamps` | stamps written into the orchestrator's reasoning (the calls' `n_stamps`; 0 without `interactive.cot_clock`); absent in episodes written before it existed |
 | `n_timers`, `n_timers_fired`, `n_timers_delivered`, `n_timer_interrupts` | response timers (`timers.jsonl` records), those whose time came (`t_fire` <= `t_end`: fired, whether delivered or then cancelled by a reply or the session's end), those delivered, and LLM calls a timer interrupted (`interrupt_cause` `timer`); absent in episodes written before they existed |
 | `n_elided_results` | older tool outputs, subagent reports, turns kept from timer interrupts and reasoning replaced or dropped to stay within `max_context_chars` |
 | `end_kill` | `{ok, n_killed, error}` of killing the commands left running when the session ended (harbor runs only) |
