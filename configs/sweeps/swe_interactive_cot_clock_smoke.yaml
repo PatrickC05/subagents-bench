@@ -1,0 +1,28 @@
+# A 4-minute smoke of swe_interactive_cot_clock.yaml on Modal: a bug every 60 s (4 bugs), with their status
+# checks and questions, on click only, for background_hinted with each clock (3 jobs, 3 sessions). It checks
+# that the stamps reach the model's reasoning (calls.jsonl n_stamps, the transcript's reasoning) and what they
+# cost (stamp_pause_sec, against blank):
+#   mkdir -p jobs/swe_interactive_cot_clock_smoke/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_clock_smoke/hints/
+#   scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_clock_smoke.yaml --model configs/vllm/models/qwen3.5-9b.yaml
+extends: configs/sweeps/swe_interactive_cot_clock.yaml
+name: swe_interactive_cot_clock_smoke
+tasks: [swe-sweep__click]
+
+overrides:
+  interactive:
+    wall_clock_sec: 240
+    interval_sec: 60
+
+harbor:
+  n_concurrent: 1
+  # x the tasks' 43200 s agent timeout = 518 s: the 240 s session, preflight's 120 s grace, and room for
+  # the subagents' shutdown and the end kill.
+  agent_timeout_multiplier: 0.012
+
+conditions:
+  manager_background_cot_session: null
+  manager_owner_cot_session: null
+  manager_background_cot_utc: null
+  manager_owner_cot_utc: null
+  manager_background_cot_blank: null
+  manager_owner_cot_blank: null

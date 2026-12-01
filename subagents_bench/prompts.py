@@ -8,6 +8,8 @@ model instances"), so the same-model control reads the same text, and the defaul
 
 from __future__ import annotations
 
+import time
+
 from .config import ExperimentConfig
 from .tools import truncate
 
@@ -366,11 +368,44 @@ RESPOND_NOW = "Respond now."
 USER_TIMER_EVENT = "[{at} elapsed] Message from the user{about}:\n{text}"
 SELF_TIMER_EVENT = "[{at} elapsed] Your timer{about} (set at {set_at}) went off:\n{text}"
 INTERRUPTED_TURN = "{body}\n\n[interrupted]"
+# Clock in the reasoning (interactive.cot_clock; docs/DESIGN.md, *Clock in the reasoning*): the line written into
+# the orchestrator's reasoning, and a paragraph at the end of its system prompt (only with stamps, so the prompt
+# of every other condition, the blank control included, stays as it was)
+COT_STAMP = {"session": "[{elapsed} elapsed]", "utc": "[{utc} UTC]", "blank": ""}
+COT_CLOCK = """
+## Clock
+While you think, the time is written into your reasoning: when you start and about every {every:g} \
+seconds after that, on a line of its own like {example}{meaning}. These lines come from the harness, \
+not from you, so you can see how much time passes while you think.
+"""
+COT_CLOCK_MEANING = {
+    "session": " (minutes:seconds since the session started, the clock of the messages)",
+    "utc": " (the time of day in UTC). The session started at {start} UTC and ends at {end} UTC",
+}
 
 
 def clock(sec: float) -> str:
     sec = max(0, int(sec))
     return f"{sec // 60}:{sec % 60:02d}"
+
+
+def utc_clock(t: float) -> str:
+    return time.strftime("%H:%M:%S", time.gmtime(t))
+
+
+def cot_stamp(kind: str, t: float, t0: float) -> str:
+    """The stamp for time ``t`` of a session that started at ``t0``: "[3:12 elapsed]", "[05:35:54 UTC]", or ""
+    (blank)."""
+    return COT_STAMP[kind].format(elapsed=clock(t - t0), utc=utc_clock(t))
+
+
+def cot_clock_note(kind: str, every_sec: float, t0: float, wall_clock_sec: float) -> str:
+    """The system prompt's paragraph about the stamps ("" for blank, which writes none)."""
+    if kind not in COT_CLOCK_MEANING:
+        return ""
+    meaning = COT_CLOCK_MEANING[kind].format(start=utc_clock(t0), end=utc_clock(t0 + wall_clock_sec))
+    example = cot_stamp(kind, t0 + 192, t0) if kind == "session" else "[05:35:54 UTC]"
+    return COT_CLOCK.format(every=every_sec, example=example, meaning=meaning)
 
 
 def timer_event(source: str, at: float, set_at: float, msg_id: int | None) -> str:

@@ -1,0 +1,550 @@
+"""The clock in the reasoning (subagents_bench/cot_clock.py, docs/DESIGN.md, *Clock in the reasoning*): a fake
+vLLM server over httpx.MockTransport (one token per character, a template like Qwen3.5's or Qwen3's, time that
+moves only as the client reads), the tool-call parser, the config, the prompt and a session."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+
+import httpx
+import pytest
+
+from fakes import ORCH, FakeFactory, Reply, assert_consistent, make_config, merge, tc
+from subagents_bench import cot_clock
+from subagents_bench.config import ConfigError, cot_clock_problems
+from subagents_bench.config import ModelConfig
+from subagents_bench.cot_clock import CotClock, coerce, parse_tool_calls, server_urls
+from subagents_bench.environment import LocalShellEnvironment
+from subagents_bench.hints import schedule
+from subagents_bench.interactive import InteractiveOrchestrator
+from subagents_bench.environment import AgentStopped
+from subagents_bench.llm import (CallCancel, CallInterrupted, ChatClient, Message, ProviderError, ToolCall, ToolResult,
+                                 ToolSpec)
+from subagents_bench.prompts import clock, cot_clock_note, cot_stamp, utc_clock
+from subagents_bench.records import EpisodeRecorder, complete_stoppable
+from test_interactive import make_task
+
+BASH = ToolSpec("bash", "Run a command.", {"type": "object", "properties": {
+    "command": {"type": "string"}, "timeout_sec": {"type": "integer"}}})
+REPLY = ToolSpec("reply", "Reply.", {"type": "object", "properties": {
+    "to": {"type": "integer"}, "text": {"type": "string"}, "eta_min": {"type": "number"}, "done": {"type": "boolean"}}})
+SPAWN = ToolSpec("spawn_subagents", "Spawn.", {"type": "object", "properties": {
+    "instructions": {"type": "array", "items": {"type": "string"}}}})
+T0 = 1000.0
+STAMP_RE = re.compile(r"\[(\d+:\d\d elapsed|\d\d:\d\d:\d\d UTC)\]\n")
+LINES = "".join(f"Step {k}: check m{k}.\n" for k in range(1, 9))  # 8 lines of 18 characters
+HERMES = '<tool_call>\n{"name": "bash", "arguments": {"command": "ls -la", "timeout_sec": 5}}\n</tool_call>'
+
+
+@pytest.fixture(autouse=True)
+def no_vllm_env(monkeypatch):
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+
+
+class Stream(httpx.SyncByteStream):
+    """One /v1/completions segment: the model's text from where the server is, a character (token) per event;
+    every character moves the clock by ``dt`` before the client reads it."""
+
+    def __init__(self, server: "FakeVLLM", max_tokens: int):
+        self.server, self.max_tokens = server, max_tokens
+
+    def __iter__(self):
+        s, n = self.server, 0
+        s.t[0] += s.prefill  # the segment's time to first token
+        while s.pos < len(s.out) and n < self.max_tokens:
+            time.sleep(s.sleep)
+            if s.fail_at is not None and s.pos == s.fail_at:
+                s.fail_at = None
+                raise httpx.ReadError("connection reset by peer")
+            c = s.out[s.pos]
+            s.pos += 1
+            n += 1
+            s.t[0] += s.dt
+            yield event({"choices": [{"index": 0, "text": c, "finish_reason": None}]})
+        yield event({"choices": [{"index": 0, "text": "", "finish_reason": "stop" if s.pos >= len(s.out) else "length"}]})
+        yield event({"choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": n}})
+        yield b"data: [DONE]\n\n"
+
+
+def event(e: dict) -> bytes:
+    return b"data: " + json.dumps(e).encode() + b"\n\n"
+
+
+class FakeVLLM:
+    """``out``: what the model writes after the rendered prompt, as if nothing were inserted. The template opens
+    the reasoning (Qwen3.5) or not (Qwen3: the model writes ``<think>`` itself, so ``out`` starts with it)."""
+
+    def __init__(self, out: str, opens: bool = True, dt: float = 0.25, fail_at: int | None = None, sleep: float = 0.0,
+                 prefill: float = 0.0):
+        self.out, self.opens, self.dt, self.fail_at, self.sleep, self.prefill = out, opens, dt, fail_at, sleep, prefill
+        self.t = [T0]
+        self.pos = 0
+        self.rendered = ""
+        self.chats: list[dict] = []
+        self.continuations: list[str] = []  # what followed the rendered prompt in each segment's request
+        self.bodies: list[dict] = []
+
+    def render(self, body: dict) -> str:
+        parts = [f"<|im_start|>{m['role']}\n{m.get('content') or ''}<|im_end|>\n" for m in body["messages"]]
+        return "".join(parts) + "<|im_start|>assistant\n" + ("<think>\n" if self.opens else "")
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        path = request.url.path
+        if path == "/tokenize":
+            if "messages" in body:
+                self.chats.append(body)
+                self.rendered = text = self.render(body)
+            else:
+                text = body["prompt"]
+                assert body["add_special_tokens"] is False
+            return httpx.Response(200, json={"tokens": [ord(c) for c in text], "count": len(text)})
+        if path == "/detokenize":
+            return httpx.Response(200, json={"prompt": "".join(map(chr, body["tokens"]))})
+        assert path == "/v1/completions", path
+        text = "".join(map(chr, body["prompt"]))
+        assert text.startswith(self.rendered)
+        cont = text[len(self.rendered):]
+        if self.pos == 0 and cont.startswith("<think>\n") and self.out.startswith("<think>\n"):
+            self.pos = len("<think>\n")  # the client opened the reasoning itself: the model goes on after it
+        self.continuations.append(cont)
+        self.bodies.append(body)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream(self, body["max_tokens"]))
+
+
+class NoSleepRng:
+    def uniform(self, a: float, b: float) -> float:
+        return 0.0
+
+
+def make_client(server: FakeVLLM, **cfg) -> ChatClient:
+    m = ModelConfig(**{"model": "Qwen/Qwen3.5-9B", "provider": "vllm", "max_output_tokens": 4000, **cfg})
+    return ChatClient(m, transport=httpx.MockTransport(server), sleep=lambda s: None, rng=NoSleepRng())
+
+
+def session_clock(server: FakeVLLM, kind: str = "session", every: float = 3.0) -> CotClock:
+    return CotClock(stamp=lambda t: cot_stamp(kind, t, T0), every_sec=every, now=lambda: server.t[0])
+
+
+def model_text(gen: str) -> str:
+    return STAMP_RE.sub("", gen)
+
+
+# --- decoding with the clock -------------------------------------------------------------------------
+
+
+def test_stamps_go_into_the_reasoning_at_line_ends_and_the_tool_call_is_parsed():
+    out = LINES + "</think>\n\n" + HERMES
+    server = FakeVLLM(out)
+    r = make_client(server).complete("SYS", [Message("user", "Fix #1.")], [BASH], clock=session_clock(server))
+
+    assert r.reasoning.startswith("[0:00 elapsed]\nStep 1: check m1.\n[0:04 elapsed]\nStep 2")
+    stamps = re.findall(r"\[(\d+:\d\d) elapsed\]", r.reasoning)
+    # 18 characters a line at 0.25 s each: a stamp is due 3 s in, mid-line, and waits for the line's end at 4.5 s
+    assert stamps == ["0:00", "0:04", "0:09", "0:13", "0:18", "0:22", "0:27", "0:31", "0:36"]
+    assert model_text(r.reasoning + "\n") == LINES  # the model's own text, unchanged
+    assert r.tool_calls == [ToolCall(r.tool_calls[0].id, "bash", {"command": "ls -la", "timeout_sec": 5})]
+    assert (r.text, r.finish_reason) == ("", "tool_calls")
+    assert (r.n_stamps, r.n_segments) == (9, 9)
+    # each segment goes on from the reply so far, stamps included; none after the reasoning closed
+    assert server.continuations[0] == "[0:00 elapsed]\n"
+    assert all(model_text(c) == out[:len(model_text(c))] for c in server.continuations)
+    assert server.continuations[-1].endswith("[0:36 elapsed]\n")
+    # the output budget shrinks by what was written (stamps too), so prompt + max_tokens stays the same
+    lens = [len(b["prompt"]) + b["max_tokens"] for b in server.bodies]
+    assert len(set(lens)) == 1 and lens[0] == len(server.rendered) + 4000
+    assert r.prompt_tokens == len(server.rendered)
+    assert r.segment_prompt_tokens == sum(len(b["prompt"]) for b in server.bodies)
+    assert r.completion_tokens == len(out) and r.tokens_estimated  # stopped segments: one token a chunk
+    assert r.reasoning_tokens is None and r.stamp_pause_sec >= 0
+    assert r.t_start <= r.t_first_chunk <= r.t_end
+
+
+def test_qwen3_template_the_reasoning_is_opened_here_and_utc_stamps():
+    out = "<think>\n" + LINES[:36] + "</think>\n\nDone, nothing to run."
+    server = FakeVLLM(out, opens=False)
+    r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server, "utc", 4.0))
+    assert server.continuations[0] == "<think>\n[00:16:40 UTC]\n"  # T0 = 1000 s
+    assert r.reasoning == "[00:16:40 UTC]\n" + LINES[:18] + "[00:16:44 UTC]\n" + LINES[18:36] + "[00:16:49 UTC]"
+    assert (r.text, r.tool_calls, r.finish_reason) == ("Done, nothing to run.", [], "stop")
+
+
+def test_a_due_stamp_waits_at_most_line_wait_sec_for_the_line_to_end():
+    out = "x" * 40 + "\n</think>\n\nok"
+    server = FakeVLLM(out, dt=0.5)
+    r = make_client(server).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server, every=1.0))
+    first, second = r.reasoning.split("\n")[1:3]
+    # due 1 s after the first token (0.5 s in); no line end, so written LINE_WAIT_SEC later, mid-line, on a line
+    # of its own
+    assert first == "x" * int((0.5 + 1.0 + cot_clock.LINE_WAIT_SEC) / 0.5) and second == "[0:04 elapsed]"
+    assert re.sub(r"\n?\[\d+:\d\d elapsed\]\n?", "", r.reasoning) == "x" * 40
+
+
+def test_a_stamp_never_splits_the_closing_tag():
+    out = "y" * 11 + "</think>\n\nok"  # with one token a character, "</think>" streams in pieces
+    server = FakeVLLM(out, dt=0.5)
+    r = make_client(server).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server, every=1.0))
+    assert (r.text, r.finish_reason) == ("ok", "stop") and "<" not in r.reasoning and r.n_stamps == 2
+
+
+def test_the_interval_starts_when_the_model_goes_on():
+    """A restart slower than every_sec (a cold cache, a busy server) does not shorten the next segment."""
+    out = LINES + "</think>\n\n" + HERMES
+    server = FakeVLLM(out, prefill=13.0)
+    r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server))
+    assert model_text(r.reasoning + "\n") == LINES and (r.n_stamps, r.n_segments) == (9, 9)  # still a line each
+    assert re.findall(r"\[(\d+:\d\d) elapsed\]", r.reasoning)[:3] == ["0:00", "0:17", "0:35"]
+
+
+def test_a_tool_call_before_the_reasoning_closes_ends_the_reasoning():
+    """Qwen3.5 sometimes calls a tool without closing its reasoning; vLLM's qwen3 parser takes <tool_call> as the end
+    of the reasoning, and so does the clock: no stamp lands inside the call, and a later </think> is dropped."""
+    call = "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>"
+    server = FakeVLLM("I will list the files.\n" + call + "\n</think>\n\nDone.", dt=1.0)
+    cancel = CallCancel()
+    r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], cancel=cancel,
+                                     clock=session_clock(server, every=1.0))
+    assert [(c.name, c.arguments) for c in r.tool_calls] == [("bash", {"command": "ls -la"})]
+    assert (r.text, r.finish_reason) == ("Done.", "tool_calls") and cancel.in_tool_call
+    assert "<" not in r.reasoning and r.reasoning.endswith("s.\n[0:23 elapsed]")  # the last stamp before the call
+
+
+def test_a_tool_call_cut_off_by_the_output_limit_does_not_run():
+    out = "</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\necho " + "x" * 200
+    server = FakeVLLM(out)
+    r = make_client(server, max_output_tokens=60).complete("SYS", [Message("user", "hi")], [BASH],
+                                                           clock=session_clock(server))
+    assert (r.finish_reason, r.tool_calls) == ("length", []) and r.text.startswith("<tool_call>\n<function=bash>")
+    text, calls = parse_tool_calls(HERMES + "\n<tool_call>\n<function=bash>\n<parameter=command>\nrm -", [BASH],
+                                   cut_off=True)
+    assert [c.arguments for c in calls] == [{"command": "ls -la", "timeout_sec": 5}] and text.startswith("<tool_call>")
+
+
+def test_blank_writes_nothing_but_stops_and_restarts_the_same_way():
+    out = LINES + "</think>\n\n" + HERMES
+    server = FakeVLLM(out, dt=0.5)  # 9 s a line: each segment stops mid-line, 6 s in, with nothing written
+    r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server, "blank"))
+    assert r.reasoning + "\n" == LINES and r.n_stamps == 0 and r.n_segments == 13  # about one every 6.5 s
+    assert server.continuations[0] == "" and all(c == out[:len(c)] for c in server.continuations)
+    assert len(r.tool_calls) == 1
+
+
+def test_the_output_budget_cuts_the_reasoning_off():
+    server = FakeVLLM(LINES * 3 + "</think>\n\nok")
+    r = make_client(server, max_output_tokens=100).complete("SYS", [Message("user", "hi")], [BASH],
+                                                            clock=session_clock(server))
+    assert (r.finish_reason, r.text, r.tool_calls) == ("length", "", [])
+    assert len(server.continuations[-1]) + server.bodies[-1]["max_tokens"] == 100
+
+
+def test_a_failed_segment_goes_on_from_what_it_streamed():
+    out = LINES + "</think>\n\n" + HERMES
+    server = FakeVLLM(out, fail_at=25)
+    r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server))
+    assert model_text(r.reasoning + "\n") == LINES and len(r.tool_calls) == 1
+    assert r.n_attempts == 2  # one retry, and nothing generated twice
+    assert server.pos == len(out)
+
+
+def test_earlier_reasoning_goes_to_tokenize_under_both_names():
+    server = FakeVLLM("</think>\n\nok", dt=0.1)
+    history = [Message("user", "hi"), Message("assistant", "", [ToolCall("c1", "bash", {"command": "ls"})],
+                                              reasoning="[0:00 elapsed]\nLook first."),
+               Message("tool", tool_results=[ToolResult("c1", "x")])]
+    make_client(server).complete("SYS", history, [BASH], clock=session_clock(server))
+    msgs = server.chats[0]["messages"]
+    assert msgs[0] == {"role": "system", "content": "SYS"}
+    assert msgs[2]["reasoning"] == msgs[2]["reasoning_content"] == "[0:00 elapsed]\nLook first."
+    assert server.chats[0]["tools"][0]["function"]["name"] == "bash" and server.chats[0]["add_generation_prompt"]
+
+
+def test_a_cancel_stops_the_segments_and_leaves_the_stamped_reasoning():
+    out = LINES * 4 + "</think>\n\n" + HERMES
+    server = FakeVLLM(out)
+    cancel = CallCancel()
+    client = make_client(server)
+    seen = []
+
+    def on_tool_call_check():
+        seen.append(cancel.in_tool_call)
+
+    original = server.__call__
+
+    def handler(request):
+        if len(server.bodies) == 3 and request.url.path == "/v1/completions":
+            on_tool_call_check()
+            cancel.cancel()
+        return original(request)
+
+    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(CallInterrupted):
+        client.complete("SYS", [Message("user", "hi")], [BASH], cancel=cancel, clock=session_clock(server))
+    reasoning, text = cancel.streamed()
+    assert reasoning == "[0:00 elapsed]\n" + LINES[:18] + "[0:04 elapsed]\n" + LINES[18:36] + "[0:09 elapsed]\n" + \
+        LINES[36:54] + "[0:13 elapsed]\n" and text == ""
+    assert seen == [False] and cancel.acc.record_fields()["n_stamps"] == 4
+    assert cancel.acc.record_fields()["n_segments"] == 4  # the fourth was requested, then cancelled
+
+
+def test_in_tool_call_once_a_tool_call_streams():
+    server = FakeVLLM("</think>\n\n<tool_call>\n<function=bash>", dt=0.1)
+    cancel = CallCancel()
+    make_client(server).complete("SYS", [Message("user", "hi")], [BASH], cancel=cancel, clock=session_clock(server))
+    assert cancel.in_tool_call
+
+
+def test_needs_a_vllm_server():
+    with pytest.raises(ProviderError, match="vllm"):
+        cot_clock.complete(ChatClient(ModelConfig(model="m", provider="prime")), "S", [], [], CotClock(str, 1.0))
+
+
+def test_server_urls(monkeypatch):
+    assert server_urls(ModelConfig(model="m", provider="vllm")) == ("http://localhost:8000/v1/completions",
+                                                                    "http://localhost:8000")
+    m = ModelConfig(model="m", provider="vllm", base_url="http://gpu:9000/v1/")
+    assert server_urls(m) == ("http://gpu:9000/v1/completions", "http://gpu:9000")
+
+
+def test_a_stop_closes_a_clocked_call():
+    """records.complete_stoppable cancels the call's stream on a stop (rec.llm gives a clocked call a cancel), so
+    its segments do not go on generating after the session ends."""
+    server = FakeVLLM(LINES * 50, sleep=0.002)
+    stop, cancel = threading.Event(), CallCancel()
+    threading.Timer(0.3, stop.set).start()
+    with pytest.raises(AgentStopped):
+        complete_stoppable(make_client(server), "S", [], [], stop, None, cancel, session_clock(server, every=1e9))
+    assert cancel.is_set()
+    time.sleep(0.2)
+    pos = server.pos
+    time.sleep(0.2)
+    assert server.pos == pos < len(server.out)
+
+
+# --- tool calls in the raw text --------------------------------------------------------------------
+
+
+def test_parse_qwen3_json_and_qwen35_xml_tool_calls():
+    xml = ("Let me look.\n<tool_call>\n<function=reply>\n<parameter=to>\n3\n</parameter>\n<parameter=text>\n"
+           "Line one.\nLine two.\n</parameter>\n<parameter=eta_min>\n2.5\n</parameter>\n<parameter=done>\nfalse\n"
+           "</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=spawn_subagents>\n"
+           "<parameter=instructions>\n[\"fix m1\", \"fix m2\"]\n</parameter>\n</function>\n</tool_call>")
+    text, calls = parse_tool_calls(xml, [REPLY, SPAWN])
+    assert text == "Let me look."
+    assert [(c.name, c.arguments) for c in calls] == [
+        ("reply", {"to": 3, "text": "Line one.\nLine two.", "eta_min": 2.5, "done": False}),
+        ("spawn_subagents", {"instructions": ["fix m1", "fix m2"]})]
+    assert len({c.id for c in calls}) == 2
+
+    _, calls = parse_tool_calls('<tool_call>\n{"name": "bash", "arguments": {"command": "grep -n \\"<function=x>\\" a"}}'
+                                '\n</tool_call>', [BASH])  # JSON first: its strings may hold "<function="
+    assert [(c.name, c.arguments) for c in calls] == [("bash", {"command": 'grep -n "<function=x>" a'})]
+
+    text, calls = parse_tool_calls("ok\n" + HERMES, [BASH])
+    assert (text, [(c.name, c.arguments) for c in calls]) == ("ok", [("bash", {"command": "ls -la", "timeout_sec": 5})])
+    _, calls = parse_tool_calls('<tool_call>{"name": "bash", "arguments": "{\\"command\\": \\"pwd\\"}"}</tool_call>', [])
+    assert calls[0].arguments == {"command": "pwd"}
+
+
+def test_parse_without_wrapper_unclosed_and_bad_blocks():
+    _, calls = parse_tool_calls("<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>", [BASH])
+    assert [(c.name, c.arguments) for c in calls] == [("bash", {"command": "ls"})]
+    _, calls = parse_tool_calls("<tool_call>\n<function=bash>\n<parameter=command>\nls -l", [BASH])  # cut off
+    assert calls[0].arguments == {"command": "ls -l"}
+    text, calls = parse_tool_calls("Hi <tool_call>{not json}</tool_call>", [BASH])
+    assert calls == [] and text == "Hi <tool_call>{not json}</tool_call>"
+    assert parse_tool_calls("Just text.", [BASH]) == ("Just text.", [])
+
+
+@pytest.mark.parametrize("raw,schema,value", [
+    ("42", {"type": "integer"}, 42), ("4.0", {"type": "number"}, 4), ("4.5", {"type": "number"}, 4.5),
+    ("abc", {"type": "integer"}, "abc"), ("TRUE", {"type": "boolean"}, True), ("0", {"type": "boolean"}, False),
+    ("null", {"type": ["integer", "null"]}, None), ("42", {"type": ["string", "integer"]}, 42),
+    ("[1]", {"type": "array"}, [1]), ('{"a": 1}', {"type": "object"}, {"a": 1}), ("text", {"type": "string"}, "text"),
+    ("7", {"anyOf": [{"type": "integer"}, {"type": "string"}]}, 7), ("b", {"enum": ["a", "b"]}, "b"),
+    ("5", None, "5"), ("[1, 2]", {"type": "weird"}, [1, 2]), ("nan", {"type": "number"}, "nan"),
+])
+def test_parameter_values_are_typed_by_the_schema(raw, schema, value):
+    assert coerce(raw, schema) == value and type(coerce(raw, schema)) is type(value)
+
+
+# --- config, prompt, session ----------------------------------------------------------------------
+
+FAST = {"interactive": {"wall_clock_sec": 4.0, "interval_sec": 0.5, "replies": True},
+        "budget": {"orchestrator_steps": 40}, "topology": "single", "orchestrator": {"provider": "vllm"}}
+
+
+@pytest.mark.parametrize("over,match", [
+    ({"cot_clock": "wall"}, "cot_clock"), ({"cot_clock": True}, "cot_clock"),
+    ({"cot_clock": "session", "cot_clock_every_sec": 0}, "cot_clock_every_sec"),
+    ({"cot_clock_every_sec": True}, "cot_clock_every_sec"), ({"cot_clock_every_sec": float("inf")}, "every_sec"),
+])
+def test_bad_cot_clock_configs(over, match):
+    with pytest.raises(ConfigError, match=match):
+        make_config(interactive=over)
+
+
+def test_the_orchestrator_must_be_a_vllm_model(tmp_path):
+    cfg = make_config(interactive={"cot_clock": "session"})  # the fake models are on Prime
+    assert cot_clock_problems(cfg) and "--model configs/vllm/models" in cot_clock_problems(cfg)[0]
+    assert not cot_clock_problems(make_config(interactive={"cot_clock": "utc"}, orchestrator={"provider": "vllm"}))
+    assert not cot_clock_problems(make_config(interactive={}))
+    rec = EpisodeRecorder(tmp_path / "ep", cfg, task_name="t")
+    with pytest.raises(ConfigError, match="vllm"):
+        InteractiveOrchestrator(cfg, None, rec, str(tmp_path), [], FakeFactory({}))
+
+
+def test_the_prompt_mentions_the_stamps_only_with_them():
+    t0 = 1764567354.0  # 05:35:54 UTC
+    assert "[3:12 elapsed]" in cot_clock_note("session", 10, t0, 1800)
+    utc = cot_clock_note("utc", 15, t0, 1800)
+    assert "every 15 seconds" in utc and "started at 05:35:54 UTC and ends at 06:05:54 UTC" in utc
+    assert cot_clock_note("blank", 10, t0, 1800) == ""
+    assert cot_stamp("session", t0 + 75.9, t0) == f"[{clock(75.9)} elapsed]" == "[1:15 elapsed]"
+
+
+def clock_session(tmp_path, script, **interactive):
+    cfg = make_config(**merge(FAST, {"interactive": interactive}))
+    task = make_task(tmp_path, 1)
+    hints = schedule(cfg.interactive, task, "task-1")[:1]
+    work = tmp_path / "work"
+    work.mkdir()
+    f = FakeFactory({ORCH: script})
+    env = LocalShellEnvironment(os.path.realpath(work))
+    rec = EpisodeRecorder(tmp_path / "ep", cfg, task_name="task-1")
+    try:
+        exit_reason = InteractiveOrchestrator(cfg, env, rec, env.workdir, hints, f).run("Fix every bug.")
+    finally:
+        env.close()
+    return exit_reason, assert_consistent(tmp_path / "ep"), f
+
+
+def test_a_session_with_the_clock(tmp_path):
+    script = [Reply("", [tc("reply", to=1, text="On it.", eta_min=3)], reasoning="Bug in m0."), Reply("")]
+    exit_reason, r, f = clock_session(tmp_path, script, cot_clock="session", cot_clock_every_sec=5)
+    assert exit_reason == "idle"
+    req = f[ORCH].requests[0]
+    assert req["system"].endswith(cot_clock_note("session", 5, 0, 4.0)) and "every 5 seconds" in req["system"]
+    assert req["clock"].every_sec == 5 and req["clock"].stamp(r["episode"]["session_t0"] + 61) == "[1:01 elapsed]"
+    calls = [c for c in r["calls"] if c["role"] == "orchestrator"]
+    assert all(c["n_stamps"] == 1 and c["n_segments"] == 1 for c in calls)
+    assert r["episode"]["n_cot_stamps"] == len(calls)
+    turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
+    assert turn["reasoning"] == "[0:00 elapsed]\nBug in m0."
+    system = next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]
+    assert "## Clock" in system
+
+
+def test_without_the_clock_nothing_changes(tmp_path):
+    script = [Reply("", [tc("reply", to=1, text="On it.", eta_min=3)], reasoning="Bug in m0."), Reply("")]
+    _, r, f = clock_session(tmp_path, script)
+    assert f[ORCH].requests[0]["clock"] is None and "## Clock" not in f[ORCH].requests[0]["system"]
+    assert all("n_stamps" not in c for c in r["calls"]) and r["episode"]["n_cot_stamps"] == 0
+
+
+@pytest.mark.parametrize("kind", ["utc", "blank"])
+def test_utc_and_blank_sessions(tmp_path, kind):
+    script = [Reply("", [tc("reply", to=1, text="On it.", eta_min=3)], reasoning="Bug in m0."), Reply("")]
+    _, r, f = clock_session(tmp_path, script, cot_clock=kind)
+    t0, system = r["episode"]["session_t0"], f[ORCH].requests[0]["system"]
+    turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
+    if kind == "utc":  # the paragraph names the session's real start and end
+        assert system.endswith(cot_clock_note("utc", 10, t0, 4.0)) and f"started at {utc_clock(t0)} UTC" in system
+        assert re.fullmatch(r"\[\d\d:\d\d:\d\d UTC\]\nBug in m0\.", turn["reasoning"])
+    else:  # nothing written and nothing said: the prompt is the twin's
+        assert "## Clock" not in system and turn["reasoning"] == "Bug in m0."
+        assert r["episode"]["n_cot_stamps"] == 0 and all(c.get("n_segments") == 1 for c in r["calls"])
+
+
+# --- a session against the fake vLLM server (the real client, real time) -----------------------------
+
+REPLY_XML = ("<tool_call>\n<function=reply>\n<parameter=to>\n1\n</parameter>\n<parameter=text>\nOn it.\n</parameter>\n"
+             "<parameter=eta_min>\n3\n</parameter>\n</function>\n</tool_call>")
+
+
+class SessionVLLM(FakeVLLM):
+    """One scripted output per orchestrator call (each chat render starts the next; then empty replies)."""
+
+    def __init__(self, outs: list[str], sleep: float = 0.005):
+        super().__init__("", dt=0.0, sleep=sleep)
+        self.outs = list(outs)
+        self.calls: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tokenize" and "messages" in json.loads(request.content):
+            self.out, self.pos = (self.outs.pop(0) if self.outs else "</think>\n\n"), 0
+            self.calls.append(self.out)
+        return super().__call__(request)
+
+
+def vllm_session(tmp_path, server: SessionVLLM, timers=(), **interactive):
+    cfg = make_config(**merge(FAST, {"interactive": {"cot_clock": "session", "cot_clock_every_sec": 0.2, **interactive}}))
+    task = make_task(tmp_path, 1)
+    hints = schedule(cfg.interactive, task, "task-1")[:1]
+    work = tmp_path / "work"
+    work.mkdir()
+    env = LocalShellEnvironment(os.path.realpath(work))
+    rec = EpisodeRecorder(tmp_path / "ep", cfg, task_name="task-1")
+    factory = lambda m: ChatClient(m, transport=httpx.MockTransport(server))  # noqa: E731
+    try:
+        orch = InteractiveOrchestrator(cfg, env, rec, env.workdir, hints, factory, timers=bool(timers) or None)
+        for t in timers:
+            orch.start_timer(**t)
+        exit_reason = orch.run("Fix every bug.")
+    finally:
+        env.close()
+    return exit_reason, assert_consistent(tmp_path / "ep")
+
+
+def test_a_clocked_session_on_a_fake_vllm_server(tmp_path):
+    server = SessionVLLM(["Bug #1 is in m0, an off-by-one.\n" * 4 + "</think>\n\n" + REPLY_XML])
+    exit_reason, r = vllm_session(tmp_path, server)
+    assert exit_reason == "idle"
+    first, *rest = [c for c in r["calls"] if c["role"] == "orchestrator"]
+    assert first["n_segments"] >= 2 and first["n_stamps"] == first["n_segments"] and first["n_attempts"] == 1
+    assert first["prompt_tokens"] == len(server.rendered) or first["prompt_tokens"] > 0
+    assert all(c["n_stamps"] >= 1 for c in rest) and r["episode"]["n_cot_stamps"] == sum(c["n_stamps"] for c in r["calls"])
+    (reply,) = r["replies"]
+    assert (reply["to"], reply["text"], reply["eta_min"]) == (1, "On it.", 3)
+    turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
+    assert turn["reasoning"].startswith("[0:00 elapsed]\nBug #1 is in m0") and turn["tool_calls"][0]["name"] == "reply"
+    assert "## Clock" in next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]
+
+
+def test_a_timer_interrupt_keeps_the_stamped_reasoning(tmp_path):
+    long = "Thinking about m0.\n" * 200  # about 19 s at 5 ms a character
+    server = SessionVLLM([long, "</think>\n\n" + REPLY_XML], sleep=0.005)
+    exit_reason, r = vllm_session(tmp_path, server, timers=[{"source": "user", "delay_sec": 0.6, "msg_id": 1}],
+                                  wall_clock_sec=8.0)
+    assert exit_reason == "idle" and server.calls[0] == long
+    stopped = next(c for c in r["calls"] if c.get("interrupt_cause") == "timer")
+    assert stopped["n_stamps"] >= 1 and stopped["n_segments"] >= 1 and stopped["n_attempts"] == 1
+    kept = next(t for t in r["transcript"] if t["msg_role"] == "assistant" and t["call_id"] == stopped["call_id"])
+    assert kept["content"].startswith("[0:00 elapsed]\nThinking about m0.") and kept["content"].endswith("[interrupted]")
+    assert len(r["replies"]) == 1 and r["timers"][0]["outcome"] == "delivered"
+
+
+def test_the_deadline_closes_a_clocked_call(tmp_path):
+    """rec.llm gives a clocked call a CallCancel, so the stop at the deadline closes its stream."""
+    server = SessionVLLM(["Thinking about m0.\n" * 2000], sleep=0.002)
+    exit_reason, r = vllm_session(tmp_path, server, wall_clock_sec=1.0)
+    assert exit_reason == "deadline"
+    time.sleep(0.3)
+    pos = server.pos
+    time.sleep(0.3)
+    assert server.pos == pos < len(server.out)
+
+
+def test_preflight_pings_through_the_clock(monkeypatch):
+    from subagents_bench import sweep
+    server = FakeVLLM("</think>\n\nOK")
+    monkeypatch.setattr(sweep, "ChatClient", lambda cfg: ChatClient(cfg, transport=httpx.MockTransport(server)))
+    m = ModelConfig(model="Qwen/Qwen3.5-9B", provider="vllm")
+    assert sweep.ping(m, clocked=True) is None and server.chats[0]["tools"][0]["function"]["name"] == "wait"
+    missing = httpx.MockTransport(lambda request: httpx.Response(404, json={"detail": "Not Found"}))
+    monkeypatch.setattr(sweep, "ChatClient", lambda cfg: ChatClient(cfg, transport=missing))
+    assert "/tokenize: HTTP 404" in sweep.ping(m, clocked=True)

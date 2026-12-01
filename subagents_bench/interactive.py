@@ -34,6 +34,11 @@ LLM call in progress unless it is streaming a tool call; the partial reply is ke
 and the next step delivers "Respond now.". A ``reply`` cancels the timers about its message; ``wait``
 wakes when a timer fires, and an idle session stays open while one is pending. The user sets them with
 ``interactive.respond_within_sec`` (one per message), the model with ``set_timer`` (``self_timer``).
+
+With ``interactive.cot_clock`` (docs/DESIGN.md, *Clock in the reasoning*; a vllm orchestrator), every orchestrator
+call is decoded in segments with the time written into its reasoning (:mod:`subagents_bench.cot_clock`): when it
+starts and about every ``cot_clock_every_sec``, as time since the session started or UTC; a paragraph at the end
+of the system prompt says so. ``blank`` decodes the same segments and writes nothing.
 """
 
 from __future__ import annotations
@@ -47,14 +52,15 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
-from .config import ExperimentConfig
+from .config import ConfigError, ExperimentConfig, cot_clock_problems
+from .cot_clock import CotClock
 from .environment import AgentStopped
 from .hints import Hint, answered_by_text
 from .llm import (BillingError, CallCancel, CallInterrupted, ChatClient, LLMError, Message, ToolCall, ToolResult,
                   ToolSpec)
 from .orchestrator import SPAWN_SPEC, Orchestrator
-from .prompts import (FIRST_HINT, REPORT_EVENT, REPORTED_SCOPE, USER_EVENT, WAIT_RESULT, clock, interactive_note,
-                      interactive_prompt, partial_turn, request_text, timer_event)
+from .prompts import (FIRST_HINT, REPORT_EVENT, REPORTED_SCOPE, USER_EVENT, WAIT_RESULT, clock, cot_clock_note,
+                      cot_stamp, interactive_note, interactive_prompt, partial_turn, request_text, timer_event)
 from .records import EpisodeRecorder
 from .snapshots import Snapshotter
 from .subagent import Dispatch, DispatchResult, Runtime, new_dispatch, run_dispatch
@@ -122,6 +128,9 @@ ELIDE_TO = 0.75  # elide down to this fraction of max_context_chars, so the prom
 class InteractiveOrchestrator(Orchestrator):
     def __init__(self, config: ExperimentConfig, env: Any, rec: EpisodeRecorder, workdir: str, hints: list[Hint],
                  client_factory: Callable[[Any], Any] = ChatClient, timers: bool | None = None):
+        problems = cot_clock_problems(config)
+        if problems:  # before anything starts (preflight checks it for a sweep)
+            raise ConfigError("; ".join(problems))
         super().__init__(config, env, rec, workdir, client_factory)
         self.icfg = config.interactive
         self.hints = hints
@@ -176,6 +185,8 @@ class InteractiveOrchestrator(Orchestrator):
                 self.snapshotter.start()
             timer.start()
             self._start_user_timers()
+            if self.icfg.cot_clock is not None:
+                self._start_cot_clock()
             self.rec.transcript(self.who, Message("system", self.system))
             template = REPORTED_SCOPE if self.icfg.scope == "reported" else FIRST_HINT
             note = f"\n\n{self.icfg.session_note.strip()}" if self.icfg.session_note else ""
@@ -230,6 +241,13 @@ class InteractiveOrchestrator(Orchestrator):
         self._finish_records()
         self.rec.finalize(exit_reason, error)
         return exit_reason
+
+    def _start_cot_clock(self) -> None:
+        """The clock in the reasoning, from the session's start: the stamps, and the system prompt's paragraph
+        about them (none for blank; the UTC clock names the session's start and end)."""
+        kind, t0 = self.icfg.cot_clock, self.t0
+        self.cot_clock = CotClock(stamp=lambda t: cot_stamp(kind, t, t0), every_sec=self.icfg.cot_clock_every_sec)
+        self.system += cot_clock_note(kind, self.icfg.cot_clock_every_sec, t0, self.icfg.wall_clock_sec)
 
     def _on_deadline(self) -> None:
         self.deadline_hit = True

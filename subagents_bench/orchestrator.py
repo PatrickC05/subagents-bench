@@ -101,6 +101,8 @@ class Orchestrator:
     _interrupt: Callable[[CallCancel], bool | str] | None = None
     last_interrupted = False  # the last step's call was interrupted
     last_interrupt_cause: str | None = None  # and by what (message | timer)
+    # The clock in the reasoning (InteractiveOrchestrator, interactive.cot_clock): None, or a cot_clock.CotClock
+    cot_clock: Any = None
 
     def _on_interrupted(self, e: CallInterrupted, call_id: str | None, step: int) -> None:
         """An interrupted call's partial reply is dropped (interactive timers keep it)."""
@@ -118,7 +120,7 @@ class Orchestrator:
         try:
             try:
                 r, call_id = self.rec.llm(self.who, self.rt.orch_client, self.system, self.messages, self.specs, step,
-                                          self._interrupt)
+                                          self._interrupt, self.cot_clock)
             except CallInterrupted as e:  # the next step delivers what interrupted it
                 interrupted, call_id = True, getattr(e, "call_id", None)
                 self.last_interrupt_cause = getattr(getattr(e, "cancel", None), "cause", None)

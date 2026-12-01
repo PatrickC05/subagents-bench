@@ -18,6 +18,7 @@ SPAWN_MODES = ("blocking", "background")
 HINT_DETAILS = ("files", "tests", "report", "symptom")
 SESSION_SCOPES = ("reported", "all")
 CHANGE_KINDS = ("cancel", "undo")  # interactive.change_of_plan
+COT_CLOCKS = ("session", "utc", "blank")  # interactive.cot_clock
 TOOL_NAMES = ("bash", "edit_file", "read_file", "list_dir", "search")
 PROVIDERS = ("prime", "sail", "vllm")  # subagents_bench.llm.PROVIDERS
 
@@ -142,6 +143,13 @@ class InteractiveConfig:
     respond_within_sec: float | None = None
     respond_now_lead_sec: float = 10.0
     self_timer: bool = False
+    # Clock in the reasoning (docs/DESIGN.md, *Clock in the reasoning*; needs a vllm orchestrator): the harness
+    # writes the time into the orchestrator's reasoning while it thinks, when the reasoning starts and about every
+    # cot_clock_every_sec after, by decoding the reply in segments (cot_clock.py). The clock: session ("[3:12
+    # elapsed]", the time since the session started) or utc ("[05:35:54 UTC]"); blank decodes the same segments and
+    # writes nothing (the control for the stamps). null: off (the chat endpoint, as before).
+    cot_clock: str | None = None
+    cot_clock_every_sec: float = 10.0
 
 
 @dataclass
@@ -298,6 +306,7 @@ def _check_interactive(cfg: ExperimentConfig) -> None:
     if isinstance(v, bool) or not isinstance(v, int) or v < 1:
         raise ConfigError(f"interactive.interrupt_max_in_row: expected an integer >= 1, got {v!r}")
     _check_timers(i)
+    _check_cot_clock(i)
     if i.require_eta and not i.replies:
         raise ConfigError("interactive.require_eta: it is a rule for `reply` to a bug: set replies: true")
     _check_changes(i)
@@ -330,6 +339,25 @@ def _check_timers(i: InteractiveConfig) -> None:
             not 0 <= lead < (v if v is not None else math.inf):
         below = f" and below respond_within_sec ({v:g})" if v is not None else ""
         raise ConfigError(f"interactive.respond_now_lead_sec: expected a number >= 0{below}, got {lead!r}")
+
+
+def _check_cot_clock(i: InteractiveConfig) -> None:
+    """The clock in the reasoning: which clock, and how often. That the orchestrator is a vllm model is checked
+    once ``--model`` has replaced it (``cot_clock_problems``), since a sweep's own models are on Prime or Sail."""
+    if i.cot_clock is not None and i.cot_clock not in COT_CLOCKS:
+        raise ConfigError(f"interactive.cot_clock: {i.cot_clock!r} is not null or one of {', '.join(COT_CLOCKS)}")
+    v = i.cot_clock_every_sec
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < math.inf:
+        raise ConfigError(f"interactive.cot_clock_every_sec: expected a positive number, got {v!r}")
+
+
+def cot_clock_problems(cfg: ExperimentConfig) -> list[str]:
+    """Why ``cfg`` cannot run its clock in the reasoning: it decodes through a vLLM server's /tokenize and
+    /v1/completions, so the orchestrator must be a vllm model."""
+    if cfg.interactive is None or cfg.interactive.cot_clock is None or cfg.orchestrator.provider == "vllm":
+        return []
+    return [f"interactive.cot_clock needs a vllm orchestrator (got provider {cfg.orchestrator.provider!r} for "
+            f"{cfg.orchestrator.model}): run it with --model configs/vllm/models/<model>.yaml"]
 
 
 def _check_changes(i: InteractiveConfig) -> None:

@@ -36,11 +36,12 @@ from typing import IO, Any, Callable
 
 import yaml
 
-from .config import ConfigError, ExperimentConfig, ModelConfig, from_dict
+from .config import ConfigError, ExperimentConfig, ModelConfig, cot_clock_problems, from_dict
+from .cot_clock import CotClock
 from .hints import (ANSWERS_VERSION, GENERATED, HINTS_DIR_ENV, HintError, fetch_source, generate_questions, generate_reports,
                     grade_replies, load_questions, load_reports, load_subtasks, n_slots, schedule, write_questions,
                     write_reports)
-from .llm import OPTIONAL_KEY, PROVIDERS, BillingError, ChatClient, Message, ProviderError
+from .llm import OPTIONAL_KEY, PROVIDERS, BillingError, ChatClient, Message, ProviderError, ToolSpec
 from .records import git_commit
 
 AGENT = "subagents_bench.harness.harbor_agent:OrchestratorAgent"
@@ -208,13 +209,14 @@ def writer_model(spec: Spec) -> ModelConfig:
 
 def check_interactive(spec: Spec) -> list[str]:
     """Problems that would fail or cut short an interactive condition's trials: a task without
-    SWE-sweep subtasks or (``report``) without a generated report per scheduled subtask, and a
+    SWE-sweep subtasks or (``report``) without a generated report per scheduled subtask, a
     harbor agent timeout (the task's ``[agent] timeout_sec`` x the multiplier) that would cancel
-    the session before its own deadline."""
+    the session before its own deadline, and the clock in the reasoning without a vllm
+    orchestrator (``cot_clock_problems``)."""
     conds = interactive(spec)
     if not conds:
         return []
-    problems = []
+    problems = [f"{c}: {p}" for c, cfg in conds.items() for p in cot_clock_problems(cfg)]
     longest = max(cfg.interactive.wall_clock_sec for cfg in conds.values())
     for t in spec.tasks:
         task = spec.dataset_path / t
@@ -551,12 +553,25 @@ def sweep_models(spec: Spec) -> list[ModelConfig]:
     return list(out.values())
 
 
-def ping(m: ModelConfig) -> str | None:
-    """One tiny request (1 retry, 60 s stall limit, 30 s retry budget); the error, or None."""
+def clock_models(spec: Spec) -> list[ModelConfig]:
+    """The vllm orchestrators of the conditions with the clock in the reasoning (``interactive.cot_clock``)."""
+    out: dict[tuple[str, str], ModelConfig] = {}
+    for cfg in interactive(spec).values():
+        if cfg.interactive.cot_clock is not None and cfg.orchestrator.provider == "vllm":
+            out.setdefault((cfg.orchestrator.model, cfg.orchestrator.base_url or ""), cfg.orchestrator)
+    return list(out.values())
+
+
+def ping(m: ModelConfig, clocked: bool = False) -> str | None:
+    """One tiny request (1 retry, 60 s stall limit, 30 s retry budget); the error, or None. ``clocked``: through
+    the clock in the reasoning (vLLM's /tokenize with a tool, /detokenize and /v1/completions, a stamp a second)."""
     client = ChatClient(dataclasses.replace(m, max_output_tokens=256, max_retries=1, request_timeout_sec=60.0,
                                             retry_budget_sec=30.0))
+    kw = {"clock": CotClock(stamp=lambda t: "[0:00 elapsed]", every_sec=1.0)} if clocked else {}
+    tools = [ToolSpec("wait", "Pause.", {"type": "object", "properties": {}})] if clocked else []
     try:
-        client.complete("You are a connectivity check.", [Message("user", "Reply with the single word OK.")], [])
+        client.complete("You are a connectivity check.", [Message("user", "Reply with the single word OK.")], tools,
+                        **kw)
     except ProviderError as e:
         if e.status == 429:  # busy, not down (Prime's per-model concurrency limit): the sweep goes on
             return None
@@ -696,6 +711,11 @@ def run(spec: Spec, jobs: list[tuple[int, str]], dry_run: bool = False, jobs_at_
             say(f"      $ SUBAGENTS_BENCH_CONFIG={_rel(configs_dir / f'{cond}.yaml', spec.root)} {hints_env}"
                 f"{shlex.join(harbor_cmd(spec, job))}")
         return 0
+    clock = [f"{c}: {p}" for c in dict.fromkeys(c for _, c in jobs) for p in cot_clock_problems(spec.configs[c])]
+    if clock:  # every trial would fail at its start (preflight checks it too, but SKIP_PREFLIGHT=1 skips that)
+        for p in clock:
+            say(p)
+        return 2
     if harbor_bin() is None:
         say("harbor not found: run scripts/setup.sh")
         return 2
@@ -888,6 +908,11 @@ def _preflight(spec: Spec, oracle: bool) -> int:
         t0 = time.time()
         err = ping(m)
         check(f"request {m.model}", err is None, err or f"answered in {time.time() - t0:.1f}s")
+    for m in clock_models(spec):
+        t0 = time.time()
+        err = ping(m, clocked=True)
+        check(f"request {m.model} with the clock in the reasoning", err is None,
+              err or f"answered in {time.time() - t0:.1f}s")
     if oracle and all(results):
         job_dir = spec.jobs_dir / "_oracle"
         if job_state(job_dir)[0] == "complete" and not _unsolved(spec, job_dir):

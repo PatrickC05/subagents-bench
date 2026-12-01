@@ -62,13 +62,15 @@ class FakeClient:
         pass
 
     def complete(self, system: str, messages: list[Message], tools: list[ToolSpec],
-                 cancel: CallCancel | None = None) -> LLMResponse:
+                 cancel: CallCancel | None = None, clock: Any = None) -> LLMResponse:
         """With ``cancel`` (interactive interrupts) the reply streams into ``cancel.acc`` like a real
         one: its reasoning at once, its text halfway, its tool calls at ``tool_at``; a cancel raises
-        CallInterrupted."""
+        CallInterrupted. With ``clock`` (the clock in the reasoning) the reasoning opens with the stamp for
+        the call's start, as one segment (the segments themselves: tests/test_cot_clock.py)."""
         t_start = time.time()
         with self._lock:
-            self.requests.append({"system": system, "messages": copy.deepcopy(messages), "tools": [t.name for t in tools]})
+            self.requests.append({"system": system, "messages": copy.deepcopy(messages), "tools": [t.name for t in tools],
+                                  "clock": clock})
             self.in_flight += 1
             self.max_in_flight = max(self.max_in_flight, self.in_flight)
             if callable(self.script):
@@ -86,13 +88,16 @@ class FakeClient:
                 _stream(item, delay, t_start, cancel)
             if isinstance(item, BaseException):
                 raise item
+            stamp = clock.stamp(t_start) if clock is not None else ""
             return LLMResponse(
                 text=item.text, tool_calls=copy.deepcopy(item.tool_calls),
                 finish_reason=item.finish_reason or ("tool_calls" if item.tool_calls else "stop"),
-                reasoning=item.reasoning, reasoning_details=copy.deepcopy(item.reasoning_details),
+                reasoning="\n".join(x for x in (stamp, item.reasoning) if x),
+                reasoning_details=copy.deepcopy(item.reasoning_details),
                 prompt_tokens=item.prompt_tokens, cached_tokens=item.cached_tokens,
                 completion_tokens=item.completion_tokens, reasoning_tokens=len(item.reasoning) // 4 or None,
                 t_start=t_start, t_first_chunk=time.time(), t_end=time.time(),
+                n_segments=1 if clock is not None else 0, n_stamps=1 if stamp else 0,
             )
         finally:
             with self._lock:
@@ -208,4 +213,6 @@ def assert_consistent(episode_dir: Path) -> dict[str, Any]:
         assert ep["n_timers_delivered"] == sum(1 for t in r["timers"] if t["outcome"] == "delivered")
         assert ep["n_timers_fired"] == sum(1 for t in r["timers"] if t["t_fire"] <= t["t_end"])
         assert ep["n_timer_interrupts"] == sum(1 for c in calls if c.get("interrupt_cause") == "timer")
+    if "n_cot_stamps" in ep:
+        assert ep["n_cot_stamps"] == sum(c.get("n_stamps") or 0 for c in calls)
     return r

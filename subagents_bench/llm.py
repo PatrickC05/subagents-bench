@@ -87,6 +87,14 @@ class LLMResponse:
     stream_repairs: int = 0
     one_call_retry: bool = False  # answered by a retry that asked for exactly one tool call (ONE_CALL_NOTE)
     n_chunks: int = 0  # stream chunks carrying content, reasoning or a tool call (Sail: about 16 tokens each)
+    # The clock in the reasoning (cot_clock.py; 0 otherwise): the segments the reply was decoded in, the stamps
+    # written into its reasoning, the prompt tokens of every segment and the time from stopping a segment to the
+    # next one's first token. tokens_estimated: a segment stopped for a stamp reports no usage (its chunks count).
+    n_segments: int = 0
+    n_stamps: int = 0
+    segment_prompt_tokens: int = 0
+    stamp_pause_sec: float = 0.0
+    tokens_estimated: bool = False
 
 
 class LLMError(Exception):
@@ -471,11 +479,8 @@ class ChatClient:
             raise _Retry("stream ended without finish_reason or [DONE]", 200)
         return acc, t_first
 
-    def complete(self, system: str, messages: list[Message], tools: list[ToolSpec],
-                 cancel: CallCancel | None = None) -> LLMResponse:
-        """One call with retries (full-jitter backoff; no retry starts past ``retry_budget_sec``; at most
-        ``max_retries`` failed attempts that are not throttling).
-        ``cancel`` (interactive interrupts) aborts it: CallInterrupted, never retried."""
+    def headers(self) -> dict[str, str]:
+        """The request headers: the API key (optional for vllm) and the provider's own headers."""
         key = os.environ.get(self._key_var)
         if not key and self.cfg.provider not in OPTIONAL_KEY:
             raise ProviderError(f"{self._key_var} is not set", n_attempts=0)
@@ -484,6 +489,19 @@ class ChatClient:
             headers["X-Sail-Completion-Window"] = self.cfg.completion_window or "balanced"
         elif os.environ.get("PRIME_TEAM_ID"):
             headers["X-Prime-Team-ID"] = os.environ["PRIME_TEAM_ID"]
+        return headers
+
+    def complete(self, system: str, messages: list[Message], tools: list[ToolSpec],
+                 cancel: CallCancel | None = None, clock: Any = None) -> LLMResponse:
+        """One call with retries (full-jitter backoff; no retry starts past ``retry_budget_sec``; at most
+        ``max_retries`` failed attempts that are not throttling).
+        ``cancel`` (interactive interrupts) aborts it: CallInterrupted, never retried. With ``clock`` (a
+        :class:`~subagents_bench.cot_clock.CotClock`; vllm only) the reply is decoded in segments with the
+        time written into its reasoning (:func:`subagents_bench.cot_clock.complete`)."""
+        if clock is not None:
+            from .cot_clock import complete as complete_clocked  # cot_clock imports this module
+            return complete_clocked(self, system, messages, tools, clock, cancel)
+        headers = self.headers()
         body = self._body(system, messages, tools)
         t_start = time.time()
         attempts, failures, backoff, one_call = 0, 0, 0.0, False
