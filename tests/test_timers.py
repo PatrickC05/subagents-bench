@@ -334,3 +334,10 @@ def test_set_timer_interrupts_and_validates_arguments(tmp_path):
     assert (t["source"], t["msg_id"], t["outcome"], t["delay_sec"]) == ("self", 1, "delivered", 0.5)
     assert orch_calls(r)[1]["interrupt_cause"] == "timer"
     assert "] Your timer for #1 (set at 0:00) went off:\nRespond now." in f[ORCH].requests[2]["messages"][-1].content
+
+
+def test_set_timer_past_the_session_end_does_not_hold_it_open(tmp_path):
+    exit_reason, r, f = timer_session(tmp_path, [Reply("", [tc("set_timer", seconds=1000)]), Reply("All done.")],
+                                      with_timers=None, interactive={"self_timer": True, "wall_clock_sec": 3.0})
+    assert exit_reason == "idle" and r["episode"]["wall_clock_sec"] < 1.5  # capped at the end: it can never fire
+    assert r["timers"][0]["outcome"] == "session_ended" and len(f[ORCH].requests) == 2
