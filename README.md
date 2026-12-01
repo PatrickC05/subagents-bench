@@ -758,9 +758,10 @@ needs `SAIL_API_KEY`.
 Messages and step notes tell the agent the time between its turns, but a model
 that thinks for minutes reads none of it while it thinks. With
 `interactive.cot_clock`, the harness writes the time into the orchestrator's
-reasoning while the model is still thinking: when the reasoning starts and
-about every `cot_clock_every_sec` (10 s) after, each stamp on a line of its own
-(docs/DESIGN.md, *Clock in the reasoning*). It needs a vLLM model: the reply is
+reasoning while the model is still thinking: about every `cot_clock_every_sec`
+(10 s) of reasoning, each stamp on a line of its own (docs/DESIGN.md, *Clock in
+the reasoning*). Nothing is written where the reasoning starts, since the prompt
+already states the time there. It needs a vLLM model: the reply is
 decoded in segments through `/tokenize` and `/v1/completions`, with a stamp
 between them.
 

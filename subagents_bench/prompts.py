@@ -374,8 +374,8 @@ INTERRUPTED_TURN = "{body}\n\n[interrupted]"
 COT_STAMP = {"session": "[{elapsed} elapsed]", "utc": "[{utc} UTC]", "blank": ""}
 COT_CLOCK = """
 ## Clock
-While you think, the time is written into your reasoning: when you start and about every {every:g} \
-seconds after that, on a line of its own like {example}{meaning}. These lines come from the harness, \
+While you think, the time is written into your reasoning about every {every:g} seconds, on a line of \
+its own like {example}{meaning}. These lines come from the harness, \
 not from you, so you can see how much time passes while you think.
 """
 COT_CLOCK_MEANING = {

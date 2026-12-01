@@ -1,7 +1,7 @@
 # Clock in the reasoning (docs/DESIGN.md, *Clock in the reasoning*): final_levels' L2 sessions (30 minutes, 6 bugs
 # every 4 minutes, a status check after bugs 1, 3 and 5, 2 code questions after each bug; replies, require_eta
 # and snapshots on; on Modal, 1 round, the six tasks) with the time written into the orchestrator's reasoning
-# while it thinks, when it starts and about every cot_clock_every_sec (10 s). A vLLM model only (--model).
+# while it thinks, about every cot_clock_every_sec (10 s) of reasoning. A vLLM model only (--model).
 # Three clocks:
 #   *_cot_session   "[3:12 elapsed]": the time since the session started, the clock of the messages
 #   *_cot_utc       "[05:35:54 UTC]": the time of day; the system prompt gives the session's start and end in UTC

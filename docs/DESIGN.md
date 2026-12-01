@@ -494,8 +494,12 @@ no timer is set.
 **Clock in the reasoning.** Harnesses give the model the time between turns: here, the `[m:ss elapsed]` headers
 of the messages and the note after each step. A model that thinks for minutes reads none of it while it thinks.
 With `interactive.cot_clock` (a vllm orchestrator that thinks, such as Qwen3 or Qwen3.5), the harness writes
-the time into the orchestrator's reasoning while the model is still thinking: when the reasoning starts and
-about every `cot_clock_every_sec` (default 10 s) of generation after, each stamp on a line of its own. The
+the time into the orchestrator's reasoning while the model is still thinking: about every
+`cot_clock_every_sec` (default 10 s) of reasoning, each stamp on a line of its own. Nothing is written where the
+reasoning starts. The prompt already states the time there (the note after each step, the messages' headers),
+and a stamp as the reasoning's first line made Qwen3.5-9B end its reasoning at once: in a smoke on vLLM, 18 of
+135 turns reasoned past the opening stamp, against 34 of 34 for blank. A turn that ended at its stamp then sat
+in the next calls' history as `<think>\n[3:09 elapsed]\n</think>`, which the model copied. The
 clock is `session` (`[3:12 elapsed]`, the time since the session started, the clock of the messages) or `utc`
 (`[05:35:54 UTC]`). A paragraph at the end of the system prompt says the stamps come from the harness, and with
 `utc` gives the session's start and end in UTC. `blank` decodes the same way and writes nothing, with the

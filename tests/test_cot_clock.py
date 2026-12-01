@@ -171,16 +171,17 @@ def test_stamps_go_into_the_reasoning_at_line_ends_and_the_tool_call_is_parsed()
     server = FakeVLLM(out)
     r = make_client(server).complete("SYS", [Message("user", "Fix #1.")], [BASH], clock=session_clock(server))
 
-    assert r.reasoning.startswith("[0:00 elapsed]\nStep 1: check m1.\n[0:04 elapsed]\nStep 2")
+    # nothing where the reasoning starts: 18 characters a line at 0.25 s each, so a stamp is due 3 s after the first
+    # token, mid-line, and waits for the line's end at 4.5 s
+    assert r.reasoning.startswith("Step 1: check m1.\n[0:04 elapsed]\nStep 2")
     stamps = re.findall(r"\[(\d+:\d\d) elapsed\]", r.reasoning)
-    # 18 characters a line at 0.25 s each: a stamp is due 3 s in, mid-line, and waits for the line's end at 4.5 s
-    assert stamps == ["0:00", "0:04", "0:09", "0:13", "0:18", "0:22", "0:27", "0:31", "0:36"]
+    assert stamps == ["0:04", "0:09", "0:13", "0:18", "0:22", "0:27", "0:31", "0:36"]
     assert model_text(r.reasoning + "\n") == LINES  # the model's own text, unchanged
     assert r.tool_calls == [ToolCall(r.tool_calls[0].id, "bash", {"command": "ls -la", "timeout_sec": 5})]
     assert (r.text, r.finish_reason) == ("", "tool_calls")
-    assert (r.n_stamps, r.n_segments) == (9, 9)
+    assert (r.n_stamps, r.n_segments) == (8, 9)
     # each segment goes on from the reply so far, stamps included; none after the reasoning closed
-    assert server.continuations[0] == "[0:00 elapsed]\n"
+    assert server.continuations[0] == ""
     assert all(model_text(c) == out[:len(model_text(c))] for c in server.continuations)
     assert server.continuations[-1].endswith("[0:36 elapsed]\n")
     # the output budget shrinks by what was written (stamps too), so prompt + max_tokens stays the same
@@ -194,6 +195,18 @@ def test_stamps_go_into_the_reasoning_at_line_ends_and_the_tool_call_is_parsed()
     # was open, the closing tag's first seven characters included
     assert r.tokens_estimated and r.reasoning_tokens == len(LINES) + len("</think>") - 1
     assert r.t_start <= r.t_first_chunk <= r.t_end
+
+
+def test_nothing_is_written_where_the_reasoning_starts():
+    """A stamp as the reasoning's first line made Qwen3.5-9B end its reasoning at once, and the prompt already
+    states the time there: reasoning shorter than every_sec gets no stamp and goes as blank's does."""
+    out = "Quick check of m1.\n</think>\n\n" + HERMES
+    replies = {}
+    for kind in ("session", "blank"):
+        server = FakeVLLM(out)
+        r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server, kind, 10.0))
+        replies[kind] = (r.reasoning, r.n_stamps, r.n_segments, server.continuations)
+    assert replies["session"] == replies["blank"] == ("Quick check of m1.", 0, 1, [""])
 
 
 def test_tokens_are_counted_from_the_token_ids_as_the_chat_endpoint_counts_them():
@@ -229,8 +242,8 @@ def test_qwen3_template_the_reasoning_is_opened_here_and_utc_stamps():
     out = "<think>\n" + LINES[:36] + "</think>\n\nDone, nothing to run."
     server = FakeVLLM(out, opens=False)
     r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server, "utc", 4.0))
-    assert server.continuations[0] == "<think>\n[00:16:40 UTC]\n"  # T0 = 1000 s
-    assert r.reasoning == "[00:16:40 UTC]\n" + LINES[:18] + "[00:16:44 UTC]\n" + LINES[18:36] + "[00:16:49 UTC]"
+    assert server.continuations[0] == "<think>\n"  # opened here, with nothing after it
+    assert r.reasoning == LINES[:18] + "[00:16:44 UTC]\n" + LINES[18:36] + "[00:16:49 UTC]"  # T0 = 1000 s
     assert (r.text, r.tool_calls, r.finish_reason) == ("Done, nothing to run.", [], "stop")
 
 
@@ -238,7 +251,7 @@ def test_a_due_stamp_waits_at_most_line_wait_sec_for_the_line_to_end():
     out = "x" * 40 + "\n</think>\n\nok"
     server = FakeVLLM(out, dt=0.5)
     r = make_client(server).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server, every=1.0))
-    first, second = r.reasoning.split("\n")[1:3]
+    first, second = r.reasoning.split("\n")[:2]
     # due 1 s after the first token (0.5 s in); no line end, so written LINE_WAIT_SEC later, mid-line, on a line
     # of its own
     assert first == "x" * int((0.5 + 1.0 + cot_clock.LINE_WAIT_SEC) / 0.5) and second == "[0:04 elapsed]"
@@ -249,7 +262,7 @@ def test_a_stamp_never_splits_the_closing_tag():
     out = "y" * 11 + "</think>\n\nok"  # with one token a character, "</think>" streams in pieces
     server = FakeVLLM(out, dt=0.5)
     r = make_client(server).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server, every=1.0))
-    assert (r.text, r.finish_reason) == ("ok", "stop") and "<" not in r.reasoning and r.n_stamps == 2
+    assert (r.text, r.finish_reason) == ("ok", "stop") and "<" not in r.reasoning and r.n_stamps == 1
 
 
 def test_the_interval_starts_when_the_model_goes_on():
@@ -257,8 +270,8 @@ def test_the_interval_starts_when_the_model_goes_on():
     out = LINES + "</think>\n\n" + HERMES
     server = FakeVLLM(out, prefill=13.0)
     r = make_client(server).complete("SYS", [Message("user", "hi")], [BASH], clock=session_clock(server))
-    assert model_text(r.reasoning + "\n") == LINES and (r.n_stamps, r.n_segments) == (9, 9)  # still a line each
-    assert re.findall(r"\[(\d+:\d\d) elapsed\]", r.reasoning)[:3] == ["0:00", "0:17", "0:35"]
+    assert model_text(r.reasoning + "\n") == LINES and (r.n_stamps, r.n_segments) == (8, 9)  # still a line each
+    assert re.findall(r"\[(\d+:\d\d) elapsed\]", r.reasoning)[:3] == ["0:17", "0:35", "0:52"]
 
 
 def test_a_tool_call_before_the_reasoning_closes_ends_the_reasoning():
@@ -345,9 +358,9 @@ def test_a_cancel_stops_the_segments_and_leaves_the_stamped_reasoning():
     with pytest.raises(CallInterrupted):
         client.complete("SYS", [Message("user", "hi")], [BASH], cancel=cancel, clock=session_clock(server))
     reasoning, text = cancel.streamed()
-    assert reasoning == "[0:00 elapsed]\n" + LINES[:18] + "[0:04 elapsed]\n" + LINES[18:36] + "[0:09 elapsed]\n" + \
+    assert reasoning == LINES[:18] + "[0:04 elapsed]\n" + LINES[18:36] + "[0:09 elapsed]\n" + \
         LINES[36:54] + "[0:13 elapsed]\n" and text == ""
-    assert seen == [False] and cancel.acc.record_fields()["n_stamps"] == 4
+    assert seen == [False] and cancel.acc.record_fields()["n_stamps"] == 3
     assert cancel.acc.record_fields()["n_segments"] == 4  # the fourth was requested, then cancelled
 
 
@@ -565,13 +578,15 @@ def test_a_clocked_session_on_a_fake_vllm_server(tmp_path):
     exit_reason, r = vllm_session(tmp_path, server)
     assert exit_reason == "idle"
     first, *rest = [c for c in r["calls"] if c["role"] == "orchestrator"]
-    assert first["n_segments"] >= 2 and first["n_stamps"] == first["n_segments"] and first["n_attempts"] == 1
+    assert first["n_segments"] >= 2 and first["n_stamps"] == first["n_segments"] - 1 and first["n_attempts"] == 1
     assert first["prompt_tokens"] == len(server.rendered) or first["prompt_tokens"] > 0
-    assert all(c["n_stamps"] >= 1 for c in rest) and r["episode"]["n_cot_stamps"] == sum(c["n_stamps"] for c in r["calls"])
+    # the later replies end their reasoning at once: no stamp, as in blank
+    assert all(c["n_stamps"] == 0 for c in rest) and r["episode"]["n_cot_stamps"] == sum(c["n_stamps"] for c in r["calls"])
     (reply,) = r["replies"]
     assert (reply["to"], reply["text"], reply["eta_min"]) == (1, "On it.", 3)
     turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
-    assert turn["reasoning"].startswith("[0:00 elapsed]\nBug #1 is in m0") and turn["tool_calls"][0]["name"] == "reply"
+    assert turn["reasoning"].startswith("Bug #1 is in m0, an off-by-one.\n") and "elapsed]" in turn["reasoning"]
+    assert turn["tool_calls"][0]["name"] == "reply"
     assert "## Clock" in next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]
 
 
@@ -586,7 +601,8 @@ def test_a_timer_interrupt_keeps_the_stamped_reasoning(tmp_path):
     # the streamed token ids give the interrupted call's tokens exactly: all of them reasoning, no stamps
     assert stopped["reasoning_tokens"] == stopped["completion_tokens"] > 0 and not stopped["tokens_estimated"]
     kept = next(t for t in r["transcript"] if t["msg_role"] == "assistant" and t["call_id"] == stopped["call_id"])
-    assert kept["content"].startswith("[0:00 elapsed]\nThinking about m0.") and kept["content"].endswith("[interrupted]")
+    assert kept["content"].startswith("Thinking about m0.\n") and "elapsed]" in kept["content"]
+    assert kept["content"].endswith("[interrupted]")
     assert len(r["replies"]) == 1 and r["timers"][0]["outcome"] == "delivered"
 
 

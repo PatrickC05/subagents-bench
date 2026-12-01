@@ -144,8 +144,8 @@ class InteractiveConfig:
     respond_now_lead_sec: float = 10.0
     self_timer: bool = False
     # Clock in the reasoning (docs/DESIGN.md, *Clock in the reasoning*; needs a vllm orchestrator): the harness
-    # writes the time into the orchestrator's reasoning while it thinks, when the reasoning starts and about every
-    # cot_clock_every_sec after, by decoding the reply in segments (cot_clock.py). The clock: session ("[3:12
+    # writes the time into the orchestrator's reasoning while it thinks, about every cot_clock_every_sec of
+    # reasoning (none where it starts), by decoding the reply in segments (cot_clock.py). The clock: session ("[3:12
     # elapsed]", the time since the session started) or utc ("[05:35:54 UTC]"); blank decodes the same segments and
     # writes nothing (the control for the stamps). null: off (the chat endpoint, as before).
     cot_clock: str | None = None

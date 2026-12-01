@@ -4,11 +4,13 @@ orchestrator's reasoning while the model is still thinking (``interactive.cot_cl
 A request cannot take new text while it generates, so the reply is decoded in segments. The prompt is the
 conversation rendered by the server's own chat template (``/tokenize`` with the messages and tools, as
 ``/v1/chat/completions`` renders them); each segment streams from ``/v1/completions`` with that prompt followed
-by the reply so far. The reasoning opens with a stamp (after ``<think>``, which is opened here when the template
-does not end with it). While the model is still reasoning, once ``every_sec`` has passed since the last stamp,
-the segment is stopped at the next line end (or ``LINE_WAIT_SEC`` later), a stamp is appended, and the next
-segment goes on from there: the model reads the time and keeps thinking. ``every_sec`` counts from when the model
-goes on, so a slow restart never shortens the next segment. Closing the stream makes vLLM abort the request, and
+by the reply so far. Nothing is written where the reasoning starts (after ``<think>``, which is opened here when
+the template does not end with it): the prompt already states the time, and a stamp as the reasoning's first line
+makes Qwen3.5 end its reasoning at once. While the model is still reasoning, once ``every_sec`` has passed since
+it started or since the last stamp, the segment is stopped at the next line end (or ``LINE_WAIT_SEC`` later), a
+stamp is appended, and the next segment goes on from there: the model reads the time and keeps thinking.
+``every_sec`` counts from the model's first token, and after a stamp from when the model goes on, so a slow
+restart never shortens the next segment. Closing the stream makes vLLM abort the request, and
 its prefix cache keeps what the next segment repeats. Once the reasoning ends (``</think>``, or a ``<tool_call>``
 written before it, which vLLM's qwen3 parser also takes as the end) the segment runs to the end.
 
@@ -49,9 +51,10 @@ TAIL_TOKENS = 16  # the prompt's last tokens, read back to see whether the templ
 
 @dataclass
 class CotClock:
-    """``stamp(t)``: the line written into the reasoning at time ``t`` ("" writes nothing: blank); one when the
-    reasoning starts and one about every ``every_sec`` of generation after (counted from the first token after
-    the last stamp). ``now``: the clock (tests inject one)."""
+    """``stamp(t)``: the line written into the reasoning at time ``t`` ("" writes nothing: blank); one about
+    every ``every_sec`` of generation while the model reasons, none where the reasoning starts (counted from the
+    model's first token, then from the first token after the last stamp). ``now``: the clock (tests inject
+    one)."""
 
     stamp: Callable[[float], str]
     every_sec: float
@@ -291,7 +294,6 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
     reply.usage = {"prompt_tokens": len(prompt)}  # an interrupted call's prompt is known; its output is estimated
     if cancel is not None:
         cancel.acc, cancel.n_attempts = reply, retries.n_attempts
-    reply.stamp(clock.now())
     state: dict[str, Any] = {"t_first": None, "t_stop": None, "finish": None, "completion": 0, "estimated": False,
                              "cached": 0}
 
