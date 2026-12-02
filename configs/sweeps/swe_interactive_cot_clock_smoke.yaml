@@ -22,10 +22,14 @@ harbor:
   # the subagents' shutdown and the end kill.
   agent_timeout_multiplier: 0.012
 
+inherit_conditions: false
 conditions:
-  manager_background_cot_session: null
-  manager_owner_cot_session: null
-  manager_background_cot_utc: null
-  manager_owner_cot_utc: null
-  manager_background_cot_blank: null
-  manager_owner_cot_blank: null
+  background_hinted_cot_session:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: {status_every: 2, questions_per_interval: 2, cot_clock: session}
+  background_hinted_cot_utc:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: {status_every: 2, questions_per_interval: 2, cot_clock: utc}
+  background_hinted_cot_blank:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: {status_every: 2, questions_per_interval: 2, cot_clock: blank}

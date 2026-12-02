@@ -1192,7 +1192,8 @@ def test_a_sweep_with_the_clock_needs_raw_completions(fake, tmp_path, capsys):
 
 
 def test_cot_clock_sweeps_load():
-    """Each condition differs from its final_levels twin (*_questions) only in its clock; a sweep's own models are
+    """Each condition differs from its final_levels twin (the same setting and level) only in its clock: L0 and L1
+    as <setting>_baseline_cot_<clock> and <setting>_eta_cot_<clock>, L2 as <setting>_cot_<clock>; a sweep's own models are
     on Sail (chat only), so the clock needs --model with DeepSeek on Prime or a vLLM model (preflight's check, and
     the session's)."""
     for model, name in (("prime/models/deepseek-v4.1-flash-1017.yaml", "deepseek/deepseek-v4.1-flash-1017"),
@@ -1205,10 +1206,12 @@ def test_cot_clock_sweeps_load():
     levels = sweep.load_spec(REPO / "configs/sweeps/final_levels.yaml", model=REPO / "configs/vllm/models/qwen3.5-9b.yaml")
     settings = ("background_hinted", "manager_background", "manager_owner")
     clocks = ("session", "utc", "blank")
-    assert sorted(spec.configs) == sorted(f"{s}_cot_{c}" for s in settings for c in clocks)
+    assert sorted(spec.configs) == sorted(f"{s}{lv}_cot_{c}" for s in settings for lv in ("_baseline", "_eta", "")
+                                          for c in clocks)
     assert spec.tasks == levels.tasks and spec.name == "swe_interactive_cot_clock-qwen3.5-9b"
     for name, cfg in spec.configs.items():
-        twin = levels.configs[re.sub(r"_cot_\w+$", "_questions", name)].to_dict()
+        base = re.sub(r"_cot_\w+$", "", name)
+        twin = levels.configs[base if re.search(r"_(baseline|eta)$", base) else f"{base}_questions"].to_dict()
         mine = cfg.to_dict()
         assert (mine["interactive"]["cot_clock"], mine["interactive"]["cot_clock_every_sec"]) == (name.rsplit("_", 1)[1], 5)
         assert twin["interactive"]["cot_clock"] is None
@@ -1216,7 +1219,7 @@ def test_cot_clock_sweeps_load():
             del d["interactive"]["cot_clock"], d["interactive"]["cot_clock_every_sec"], d["name"]
         assert mine == twin
     own = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml")  # loads, but cannot run as is
-    assert len([p for p in sweep.check_interactive(own) if "served through raw completions" in p]) == 9
+    assert len([p for p in sweep.check_interactive(own) if "served through raw completions" in p]) == 27
     assert sweep.clock_models(own) == []
     smoke = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock_smoke.yaml")
     assert sorted(smoke.configs) == [f"background_hinted_cot_{c}" for c in ("blank", "session", "utc")]

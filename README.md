@@ -775,11 +775,13 @@ only.
 
 A stamp stands on a line of its own for DeepSeek, and opens a line that the
 model goes on writing for Qwen (`[3:21 elapsed] Now check m2.`).
-`configs/sweeps/swe_interactive_cot_clock.yaml` runs final_levels' L2 sessions
-for background_hinted, manager_background and manager_owner with each clock
-(9 jobs, 54 sessions). Each condition's twin without the clock is
-final_levels' `*_questions`, run with the same `--model`: preflight checks that
-the clock's rendering is the prompt the twin gets from Prime's chat endpoint.
+`configs/sweeps/swe_interactive_cot_clock.yaml` runs final_levels' sessions
+at L0, L1 and L2 for background_hinted, manager_background and manager_owner
+with each clock (27 jobs, 162 sessions): `<setting>_baseline_cot_<clock>` (L0),
+`<setting>_eta_cot_<clock>` (L1) and `<setting>_cot_<clock>` (L2). Each
+condition's twin without the clock is final_levels' condition of the same
+setting and level, run with the same `--model`: preflight checks that the
+clock's rendering is the prompt the twin gets from Prime's chat endpoint.
 `swe_interactive_cot_clock_smoke.yaml` is a 4-minute smoke on click, with a
 stamp every second. Each clocked call records `n_stamps`, `n_segments` and
 `stamp_pause_sec` (what the stamps cost) in `calls.jsonl`.
