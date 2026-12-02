@@ -19,6 +19,7 @@ HINT_DETAILS = ("files", "tests", "report", "symptom")
 SESSION_SCOPES = ("reported", "all")
 CHANGE_KINDS = ("cancel", "undo")  # interactive.change_of_plan
 COT_CLOCKS = ("session", "utc", "blank")  # interactive.cot_clock
+COT_CLOCK_MODES = ("interval", "events")  # interactive.cot_clock_mode
 TOOL_NAMES = ("bash", "edit_file", "read_file", "list_dir", "search")
 PROVIDERS = ("prime", "sail", "vllm")  # subagents_bench.llm.PROVIDERS
 CHAT_FORMATS = ("deepseek-v4.1",)  # ModelConfig.chat_format: subagents_bench.cot_clock.CHAT_FORMATS
@@ -157,6 +158,12 @@ class InteractiveConfig:
     # off (the chat endpoint, as before).
     cot_clock: str | None = None
     cot_clock_every_sec: float = 10.0
+    # When the clock writes (docs/DESIGN.md, *Event clock*): interval, about every cot_clock_every_sec of reasoning
+    # (above); events, a line for each thing the orchestrator did or received since its previous call (each of its
+    # tool calls starting and ending, each message or subagent report delivered to it), written where each of its
+    # calls' reasoning starts ("[3:12 elapsed] bash ended"); the reply is then decoded in one segment (no stops), and
+    # cot_clock_every_sec is not used. Needs a Prime orchestrator with a chat_format.
+    cot_clock_mode: str = "interval"
 
 
 @dataclass
@@ -363,6 +370,10 @@ def _check_cot_clock(i: InteractiveConfig) -> None:
     v = i.cot_clock_every_sec
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < math.inf:
         raise ConfigError(f"interactive.cot_clock_every_sec: expected a positive number, got {v!r}")
+    if i.cot_clock_mode not in COT_CLOCK_MODES:
+        raise ConfigError(f"interactive.cot_clock_mode: {i.cot_clock_mode!r} is not one of {', '.join(COT_CLOCK_MODES)}")
+    if i.cot_clock_mode == "events" and i.cot_clock is None:
+        raise ConfigError("interactive.cot_clock_mode events needs cot_clock (session, utc or blank)")
 
 
 def cot_clock_problems(cfg: ExperimentConfig) -> list[str]:
@@ -370,7 +381,13 @@ def cot_clock_problems(cfg: ExperimentConfig) -> list[str]:
     decodes through raw completions: a vLLM server's (/tokenize renders the prompt), or Prime's for a model whose
     prompt the clock renders itself (``chat_format``). Sail serves chat only."""
     o = cfg.orchestrator
-    if cfg.interactive is None or cfg.interactive.cot_clock is None or o.provider == "vllm":
+    if cfg.interactive is None or cfg.interactive.cot_clock is None:
+        return []
+    if cfg.interactive.cot_clock_mode == "events" and not (o.provider == "prime" and o.chat_format is not None):
+        return [f"interactive.cot_clock_mode events writes where the reasoning starts, which ended Qwen3.5's reasoning "
+                f"(docs/DESIGN.md); run it on Prime with --model configs/prime/models/deepseek-v4.1-flash-1017.yaml "
+                f"(got provider {o.provider!r} for {o.model})"]
+    if o.provider == "vllm":
         return []
     if o.provider == "prime" and o.chat_format is not None:
         if o.reasoning_effort not in CHAT_FORMAT_EFFORTS[o.chat_format]:

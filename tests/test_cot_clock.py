@@ -958,3 +958,304 @@ def test_an_interrupted_prime_call_records_its_streamed_tokens(tmp_path, monkeyp
     assert stopped["reasoning_tokens"] == stopped["completion_tokens"] and \
         streamed - 3 <= stopped["completion_tokens"] <= streamed + 3  # a token a character, not 16
     assert stopped["tokens_estimated"] and stopped["prompt_tokens"] > 0
+
+
+# -- the event clock (cot_clock_mode events) ----------------------------------------------------------------------
+
+import math  # noqa: E402
+
+from subagents_bench import deepseek_v41  # noqa: E402
+from subagents_bench.cot_clock import EVENT_LABEL, STAMP_LIKE  # noqa: E402
+from subagents_bench.prompts import COT_EVENT, UNKNOWN_TOOL, cot_events_note  # noqa: E402
+
+EVENTS = ((T0 + 5, "bash started"), (T0 + 9, "bash ended"))
+
+
+def event_clock(kind: str = "session", events=EVENTS) -> CotClock:
+    return CotClock(stamp=lambda t: cot_stamp(kind, t, T0), every_sec=math.inf, now=lambda: T0, events=events)
+
+
+def test_event_lines_are_written_where_the_reasoning_starts(monkeypatch):
+    """The event clock's lines open the reasoning, before the first segment: prompt, not the model's tokens, so
+    the counts, the output budget and the stops are the model's alone."""
+    server = FakePrime(LINES + "</think>Done.")
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=event_clock())
+    first = server.bodies[0]
+    assert first["prompt"].endswith("<｜Assistant｜><think>[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n")
+    assert r.reasoning == "[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n" + LINES.rstrip("\n")
+    assert (r.n_segments, r.n_stamps, r.stamp_pause_sec, r.reasoning_after_cuts, r.stamp_times) == (1, 0, 0.0, [], [])
+    assert r.n_event_lines == 2 and r.cot_events == [{"t": T0 + 5, "event": "bash started"},
+                                                     {"t": T0 + 9, "event": "bash ended"}]
+    assert r.reasoning_tokens == len(ds_tokenize(LINES)) and r.n_model_stamps == 0
+    assert r.prompt_tokens == len(ds_tokenize(first["prompt"])) and not r.tokens_estimated
+    assert first["max_tokens"] == 4000 and r.text == "Done."
+
+
+def test_the_event_clock_never_stops(monkeypatch):
+    server = FakePrime(LINES * 4 + "</think>Done.")
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=event_clock())
+    assert len(server.bodies) == 1 and r.n_segments == 1 and r.n_stamps == 0 and r.n_event_lines == 2
+
+
+def test_utc_event_lines(monkeypatch):
+    server = FakePrime(LINES + "</think>Done.")
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [],
+                                                        clock=event_clock("utc"))
+    lines = r.reasoning.split("\n")[:2]
+    assert lines == [f"[{utc_clock(T0 + 5)} UTC] bash started", f"[{utc_clock(T0 + 9)} UTC] bash ended"]
+
+
+def test_event_blank_writes_nothing_and_records_the_events(monkeypatch):
+    server = FakePrime(LINES + "</think>Done.")
+    b = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [],
+                                                        clock=event_clock("blank"))
+    plain = FakePrime(LINES + "</think>Done.")
+    make_prime_client(plain, monkeypatch).complete("SYS", [Message("user", "hi")], [],
+                                                   clock=event_clock("blank", events=None))
+    assert server.bodies[0]["prompt"] == plain.bodies[0]["prompt"]  # byte for byte the prompt without events
+    assert b.n_event_lines == 0 and len(b.cot_events) == 2 and b.reasoning == LINES.rstrip("\n")
+
+
+def test_a_turn_with_only_event_lines(monkeypatch):
+    """A reply that does not reason keeps the lines as its reasoning (no reasoning tokens, so no reasoning end),
+    and they are rendered back into later prompts."""
+    server = FakePrime("</think>" + DSML_CALL)
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [BASH], clock=event_clock())
+    assert r.reasoning == "[0:05 elapsed] bash started\n[0:09 elapsed] bash ended"
+    assert r.reasoning_tokens == 0 and r.t_reasoning_end is None and r.tool_calls[0].name == "bash"
+    turn = Message("assistant", r.text, tool_calls=r.tool_calls, reasoning=r.reasoning)
+    msgs = [Message("user", "hi"), turn, Message("tool", tool_results=[ToolResult(r.tool_calls[0].id, "ok")])]
+    later = deepseek_v41.render("SYS", [w for m in msgs for w in cot_clock._wire(m)], cot_clock._tool_specs([BASH]),
+                                "high")
+    assert "<think>[0:05 elapsed] bash started\n[0:09 elapsed] bash ended</think>" in later
+
+
+def test_n_model_stamps_ignores_event_lines_but_counts_the_models_own(monkeypatch):
+    server = FakePrime("Step 1.\n[0:20 elapsed]\nStep 2.\n</think>ok")
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=event_clock())
+    assert r.n_event_lines == 2 and r.n_model_stamps == 1
+
+
+def test_a_retried_event_segment_keeps_the_prefix_once(monkeypatch):
+    server = FakePrime(LINES + "</think>Done.", fail_at=25)
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=event_clock())
+    assert r.n_attempts == 2 and r.text == "Done."
+    assert server.bodies[-1]["prompt"].count("[0:05 elapsed] bash started\n") == 1
+    assert r.reasoning == "[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n" + LINES.rstrip("\n")
+
+
+def test_event_labels_are_safe():
+    """Every label the harness can write is fixed lowercase text: no special token, no stamp, never the message
+    header's 'Message', whatever the tool names, agent ids and message ids."""
+    from subagents_bench.interactive import InteractiveOrchestrator as IO
+    tools = ["bash", "read_file", "list_dir", "search", "edit_file", "spawn_subagents", "wait", "reply",
+             "stop_subagents", "set_timer", UNKNOWN_TOOL]
+    labels = [COT_EVENT["tool_start"].format(tool=t) for t in tools] + \
+        [COT_EVENT["tool_end"].format(tool=t) for t in tools] + \
+        [COT_EVENT["message"].format(id=k) for k in range(1, 100)] + \
+        [COT_EVENT["report"].format(agent=IO._agent_label(f"sub-{k}")) for k in range(1, 100)] + \
+        [COT_EVENT["message_no_id"], COT_EVENT["timer"], COT_EVENT["interrupted"],
+         COT_EVENT["report"].format(agent=IO._agent_label("</think>"))]
+    for label in labels:
+        assert EVENT_LABEL.fullmatch(label), label
+        assert not any(x in label for x in ("<", "｜", "think", "DSML")) and not STAMP_LIKE.search(label)
+        assert not label.startswith("Message")
+    reply = cot_clock._Reply(event_clock(), "<think>", fmt=cot_clock.DEEPSEEK_V41)
+    with pytest.raises(ValueError):
+        reply.write_events(((T0, "</think>"),))
+
+
+def test_event_clock_config(tmp_path):
+    assert make_config(**merge(FAST, {"interactive": {"cot_clock": "session"}})).interactive.cot_clock_mode == "interval"
+    with pytest.raises(ConfigError, match="cot_clock_mode"):
+        make_config(**merge(FAST, {"interactive": {"cot_clock": "session", "cot_clock_mode": "often"}}))
+    with pytest.raises(ConfigError, match="needs cot_clock"):
+        make_config(**merge(FAST, {"interactive": {"cot_clock_mode": "events"}}))
+    events = {"interactive": {"cot_clock": "session", "cot_clock_mode": "events"}}
+    vllm = make_config(**merge(FAST, {**events, "orchestrator": {"provider": "vllm", "model": "Qwen/Qwen3.5-9B"}}))
+    assert any("cot_clock_mode events" in p for p in cot_clock_problems(vllm))
+    no_format = make_config(**merge(FAST, {**events, "orchestrator": {"provider": "prime", "model": "x/y"}}))
+    assert any("cot_clock_mode events" in p for p in cot_clock_problems(no_format))
+    prime = make_config(**merge(FAST, {**events, "orchestrator": {"provider": "prime", "model": "x/y",
+                                                                  "chat_format": "deepseek-v4.1",
+                                                                  "reasoning_effort": "high"}}))
+    assert cot_clock_problems(prime) == []
+    with pytest.raises(ConfigError, match="cot_clock_mode events"):
+        InteractiveOrchestrator(vllm, None, None, str(tmp_path), [], FakeFactory({}))
+
+
+def test_the_event_note():
+    s = cot_events_note("session", 0, 1800)
+    assert s.endswith("[3:10 elapsed] wait started\n[3:12 elapsed] wait ended\n[3:12 elapsed] message #4 received\n"
+                      "The times are minutes:seconds since the session started, the clock of the messages. These lines "
+                      "come from the harness, not from you, so you can see when things happened and how long they "
+                      "took.\n")
+    u = cot_events_note("utc", T0, 1800)
+    assert f"started at {utc_clock(T0)} UTC and ends at {utc_clock(T0 + 1800)} UTC" in u
+    assert cot_events_note("blank", T0, 1800) == "" and "timer going off" not in s
+    assert "timer going off and your response being interrupted" in cot_events_note("session", 0, 1800, True)
+
+
+def test_an_event_clocked_session_on_a_fake_prime(tmp_path, monkeypatch):
+    """A whole session with the event clock on Prime: message #1 opens the first call; the reply tool's start and
+    end open the next; every call records its events; the lines stay in the reasoning rendered back later."""
+    monkeypatch.setenv("PRIME_API_KEY", "k")
+    server = SessionPrime(["Bug #1 is in m0.\n</think>" + DS_REPLY, "</think>Done for now."])
+    prime = {"provider": "prime", "model": "deepseek/deepseek-v4.1-flash-1017", "chat_format": "deepseek-v4.1",
+             "reasoning_effort": "high"}
+    exit_reason, r = vllm_session(tmp_path, server, orchestrator=prime, cot_clock_mode="events")
+    assert exit_reason == "idle"
+    calls = [c for c in r["calls"] if c["role"] == "orchestrator"]
+    t0 = r["episode"]["session_t0"]
+    first, second = calls[0], calls[1]
+    assert [e["event"] for e in first["cot_events"]] == ["message #1 received"] and first["n_event_lines"] == 1
+    assert abs(first["cot_events"][0]["t"] - t0) < 1e-3 and first["n_segments"] == 1 and first["n_stamps"] == 0
+    tools = [t for t in r["tools"] if t["role"] == "orchestrator" and t["name"] == "reply"]
+    assert [e["event"] for e in second["cot_events"]][:2] == ["reply started", "reply ended"]
+    assert abs(second["cot_events"][0]["t"] - round(tools[0]["t_start"], 3)) < 1e-3
+    assert r["episode"]["n_cot_event_lines"] == sum(c.get("n_event_lines") or 0 for c in calls)
+    turns = [t for t in r["transcript"] if t["msg_role"] == "assistant"]
+    assert turns[0]["reasoning"].startswith("[0:00 elapsed] message #1 received\nBug #1 is in m0.")
+    assert "[0:00 elapsed] message #1 received\nBug #1 is in m0.</think>" in server.rendered
+    events = [e["event"] for c in calls for e in c["cot_events"]]
+    assert len(events) == len(set((c["call_id"], e["t"], e["event"]) for c in calls for e in c["cot_events"]))
+    system = next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]
+    assert system.endswith(cot_events_note("session", t0, 4.0)) and "about every" not in system
+
+
+def test_an_event_clocked_blank_session_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRIME_API_KEY", "k")
+    server = SessionPrime(["Bug #1 is in m0.\n</think>" + DS_REPLY, "</think>Done for now."])
+    prime = {"provider": "prime", "model": "deepseek/deepseek-v4.1-flash-1017", "chat_format": "deepseek-v4.1",
+             "reasoning_effort": "high"}
+    _, r = vllm_session(tmp_path, server, orchestrator=prime, cot_clock="blank", cot_clock_mode="events")
+    calls = [c for c in r["calls"] if c["role"] == "orchestrator"]
+    assert all(c["n_event_lines"] == 0 and c["cot_events"] for c in calls[:2])
+    assert r["episode"]["n_cot_event_lines"] == 0
+    system = next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]
+    assert "## Clock" not in system
+    turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
+    assert turn["reasoning"] == "Bug #1 is in m0."
+
+
+def test_interval_records_have_no_event_fields(monkeypatch):
+    server = FakePrime(LINES + "</think>Done.")
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=session_clock(server))
+    assert r.cot_events is None and r.n_event_lines == 0
+
+
+def test_a_message_interrupt_requeues_the_events():
+    """An interrupt never keeps the call's lines (a message interrupt drops the reply; a timer interrupt keeps the
+    model's partial turn without them), so the call's events open the next call again, then the interrupt."""
+    from subagents_bench.interactive import InteractiveOrchestrator as IO
+    o = IO.__new__(IO)
+    o._events, o._events_lock, o._taken, o.timers = [(5.0, "message #3 received")], threading.Lock(), \
+        [(1.0, "bash started"), (2.0, "bash ended")], None
+    e = CallInterrupted("x")
+    e.cancel = type("C", (), {"cause": "message"})()
+    o._on_interrupted(e, None, 1)
+    assert [label for _, label in o._events] == ["bash started", "bash ended", "message #3 received",
+                                                 "your response was interrupted"] and o._taken == []
+    o._events, o._taken = [], [(1.0, "bash started")]
+    e.cancel = type("C", (), {"cause": "timer"})()
+    o._on_interrupted(e, None, 2)
+    assert [label for _, label in o._events] == ["bash started", "your response was interrupted"]
+
+
+def test_an_aborted_event_call_records_its_events():
+    reply = cot_clock._Reply(event_clock(), "<think>", fmt=cot_clock.DEEPSEEK_V41)
+    reply.write_events(EVENTS)
+    f = reply.record_fields()
+    assert f["n_event_lines"] == 2 and [e["event"] for e in f["cot_events"]] == ["bash started", "bash ended"]
+    plain = cot_clock._Reply(session_clock(FakePrime("")), "<think>", fmt=cot_clock.DEEPSEEK_V41).record_fields()
+    assert "cot_events" not in plain and "n_event_lines" not in plain
+
+
+def event_session(tmp_path, spawn_mode="background"):
+    """A FakeFactory session with the event clock on a Prime-shaped orchestrator: replies, background spawns, bash,
+    a tool that does not exist, explicit waits and text-only turns (implicit waits), four messages."""
+    import collections  # noqa: F401
+    from fakes import SUB, records
+    prime = {"provider": "prime", "model": ORCH, "chat_format": "deepseek-v4.1", "reasoning_effort": "high",
+             "max_output_tokens": 1000}
+    cfg = make_config(**merge({"interactive": {"wall_clock_sec": 4.0, "interval_sec": 0.5, "replies": True,
+                                               "cot_clock": "session", "cot_clock_mode": "events"},
+                               "budget": {"orchestrator_steps": 80}},
+                              {"orchestrator": prime, "subagent": {"spawn_mode": spawn_mode}}))
+    task = make_task(tmp_path, 4)
+    hints = schedule(cfg.interactive, task, "task-1")[:4]
+    work = tmp_path / "work"
+    (work / "src").mkdir(parents=True, exist_ok=True)
+    n = {"k": 0}
+
+    def orch(system, messages, tools):
+        n["k"] += 1
+        last = messages[-1]
+        ids = re.findall(r"#(\d+)", last.content or "") if last.role == "user" else []
+        if ids:
+            calls = [tc("reply", to=int(ids[0]), text="On it.", eta_min=3),
+                     tc("spawn_subagents", instructions=["Fix src/m0.py"]), tc("bash", command="sleep 0.05")]
+            if n["k"] % 2:
+                calls.append(tc("nonexistent_tool"))
+            return Reply("", calls, latency=0.05)
+        if n["k"] % 3 == 0:
+            return Reply("Waiting.", [], latency=0.05)  # a text-only turn: the implicit wait
+        return Reply("", [tc("wait", timeout_sec=0.3)], latency=0.05)
+
+    def sub(system, messages, tools):
+        if len(messages) == 1:
+            return Reply("", [tc("bash", command="sleep 0.2")])
+        return Reply("", [tc("submit", report="done")])
+
+    f = FakeFactory({ORCH: orch, SUB: sub})
+    env = LocalShellEnvironment(os.path.realpath(work))
+    rec = EpisodeRecorder(tmp_path / "ep", cfg, task_name="task-1")
+    try:
+        InteractiveOrchestrator(cfg, env, rec, env.workdir, hints, f).run("Fix every bug.")
+    finally:
+        env.close()
+    return records(tmp_path / "ep"), f
+
+
+@pytest.mark.parametrize("spawn_mode", ["background", "blocking"])
+def test_event_sources_in_a_session(tmp_path, spawn_mode):
+    """Every orchestrator tool call (explicit, unknown, the implicit wait) gives one started and one ended line at
+    its tools row's times, every delivered message and report one received line at its delivery time; each event
+    opens exactly one call, in time order, before that call started; a subagent's tool calls never appear."""
+    import collections
+    r, f = event_session(tmp_path, spawn_mode)
+    reqs = f.clients[ORCH].requests
+    calls = [c for c in r["calls"] if c["role"] == "orchestrator"]
+    assert reqs[0]["clock"].every_sec == math.inf
+    t0 = r["episode"]["session_t0"]
+    assert reqs[0]["clock"].events == ((t0, "message #1 received"),)
+    taken = [(t, label) for q in reqs for t, label in q["clock"].events]
+    assert len(taken) == len(set(taken)), "an event taken twice"
+    names = {s for s in reqs[0]["tools"]}
+    rows = [t for t in r["tools"] if t["role"] == "orchestrator"]
+    expected = collections.Counter()
+    for t in rows:
+        name = t["name"] if t["name"] in names else UNKNOWN_TOOL
+        expected[(t["t_start"], f"{name} started")] += 1
+        expected[(t["t_end"], f"{name} ended")] += 1
+    got = collections.Counter(e for e in taken if e[1].endswith((" started", " ended")))
+    # the last call's tools (and the last wait, cut by the deadline) are never taken: no call comes after them
+    assert not got - expected and len(expected - got) <= 4
+    assert any(label == "unknown tool started" for _, label in taken)
+    assert any(label == "wait started" for _, label in taken) and any(t["arguments"].get("implicit") for t in rows)
+    sub_tools = {t["name"] for t in r["tools"] if t["role"] != "orchestrator"} - names
+    assert not any(label.split(" ")[0] in sub_tools for _, label in taken)
+    for x in r["inbox"]:
+        if x["t_delivered"] is None or (x["kind"] == "report" and spawn_mode == "blocking"):
+            continue
+        if x["kind"] == "report":
+            agent = next(d["agent_id"] for d in r["dispatches"] if d["dispatch_id"] == x["dispatch_id"])
+            label = f"report from {agent} received"
+        else:
+            label = f"message #{x['msg_id']} received"
+        assert sum(1 for t, lb in taken if lb == label and abs(t - x["t_delivered"]) < 1e-6) == 1, label
+    if spawn_mode == "background":
+        assert any(label.startswith("report from ") for _, label in taken)
+    for q, c in zip(reqs, calls):
+        ts = [t for t, _ in q["clock"].events]
+        assert ts == sorted(ts) and all(t <= c["t_start"] for t in ts)

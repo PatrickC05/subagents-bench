@@ -6,9 +6,9 @@ A request cannot take new text while it generates, so the reply is decoded in se
 conversation rendered by the vLLM server's own chat template (``/tokenize`` with the messages and tools, as
 ``/v1/chat/completions`` renders them), or here in the model's format (:mod:`subagents_bench.deepseek_v41`, the
 prompt Prime's chat endpoint renders); each segment streams from the raw completions endpoint with that prompt
-followed by the reply so far. Nothing is written where the reasoning starts (after ``<think>``, which is opened
-here when the template does not end with it): the prompt already states the time, and a stamp as the reasoning's
-first line made Qwen3.5 end its reasoning at once. A stamp opens a line (Qwen) or stands on a line of its own
+followed by the reply so far. The interval clock writes nothing where the reasoning starts (after ``<think>``,
+which is opened here when the template does not end with it): the prompt already states the time, and a stamp as
+the reasoning's first line made Qwen3.5 end its reasoning at once. A stamp opens a line (Qwen) or stands on a line of its own
 (DeepSeek), as :class:`ChatFormat` says. While the model is still reasoning, once ``every_sec`` has passed since
 it started or since the last stamp, the segment is stopped at the next line end (or ``LINE_WAIT_SEC`` later), a
 stamp is appended, and the next segment goes on from there: the model reads the time and keeps thinking.
@@ -30,6 +30,15 @@ from the text it streamed. A segment stopped for a stamp reports no usage, so th
 tokens are counted from the tokens each chunk carries, as the chat endpoint counts them (:meth:`_Reply.count`):
 token ids on vLLM (``return_token_ids``), token texts in logprobs on Prime (which merges tokens into a chunk, so
 the chunk is fed token by token and a stamp still comes at a line end).
+
+The event clock (``interactive.cot_clock_mode`` events; docs/DESIGN.md, *Event clock*; Prime with a chat_format
+only) writes nothing while the model thinks. Each orchestrator call's reasoning opens with a line per thing the
+orchestrator did or received since its previous call (``CotClock.events``: its tool calls starting and ending,
+messages and reports delivered to it), "<stamp> <label>" each on a line of its own, written before the first
+segment (:meth:`_Reply.write_events`). The lines are prompt, not the model's: they are never fed or counted, so
+the reply's tokens and its output budget are the model's alone, and with ``every_sec`` infinite the reply is one
+segment (no stops). blank records the events and writes nothing. The reasoning kept for later turns holds the
+lines, as it holds the interval clock's stamps.
 """
 
 from __future__ import annotations
@@ -55,16 +64,23 @@ STAMP_LIKE = re.compile(r"\[(\d+:\d\d elapsed|\d\d:\d\d:\d\d UTC)\]")  # a stamp
 TAIL_TOKENS = 16  # the prompt's last tokens, read back to see whether the template opened the reasoning
 
 
-@dataclass
+@dataclass(frozen=True)
 class CotClock:
     """``stamp(t)``: the line written into the reasoning at time ``t`` ("" writes nothing: blank); one about
     every ``every_sec`` of generation while the model reasons, none where the reasoning starts (counted from the
     model's first token, then from the first token after the last stamp). ``now``: the clock (tests inject
-    one)."""
+    one). ``events`` (the event clock, cot_clock_mode events; None otherwise): the (time, label) of each thing the
+    orchestrator did or received since its previous call, each written as "<stamp> <label>" on a line of its own
+    where this call's reasoning starts (none for blank); ``every_sec`` is then ``math.inf``, so the reply is decoded
+    in one segment."""
 
     stamp: Callable[[float], str]
     every_sec: float
     now: Callable[[], float] = time.time
+    events: tuple[tuple[float, str], ...] | None = None
+
+
+EVENT_LABEL = re.compile(r"[a-z0-9 #_-]+")  # an event line's label: never text the model or the user wrote
 
 
 def server_urls(cfg: Any) -> tuple[str, str]:
@@ -113,6 +129,24 @@ class _Reply:
         self.stamp_times: list[float] = []  # when the harness wrote each stamp (the time it shows)
         self.conts: list[int] = []  # each segment's continuation tokens (the reply so far, stamps included)
         self.cuts: list[int] = []  # the reasoning's tokens at each stop for a stamp (blank's stops too)
+        self.event_lines: list[str] = []  # the event clock's lines written where the reasoning starts
+        self.cot_events: list[dict[str, Any]] | None = None  # the events this call took (blank's too)
+
+    def write_events(self, events: tuple[tuple[float, str], ...]) -> None:
+        """The event clock: record the events, and write a line for each ("<stamp> <label>", none for blank) where
+        the reasoning starts, before the first segment. The lines are prompt, not the model's: they are never fed,
+        counted or stamped, so the reply's tokens, its output budget and its stops are the model's alone."""
+        self.cot_events = [{"t": round(t, 3), "event": label} for t, label in events]
+        if self.close_at is not None:  # no reasoning to write into (thinking off)
+            return
+        for t, label in events:
+            if not EVENT_LABEL.fullmatch(label):
+                raise ValueError(f"event label {label!r} is not fixed lowercase text")
+            stamp = self.clock.stamp(t)
+            if stamp:
+                line = f"{stamp} {label}"
+                self.gen += ("" if not self.gen or self.gen.endswith("\n") else "\n") + line + "\n"
+                self.event_lines.append(line)
 
     @property
     def reasoning(self) -> list[str]:
@@ -206,14 +240,16 @@ class _Reply:
     @property
     def n_model_stamps(self) -> int:
         """Stamp-like lines in the reasoning that the harness did not write (the model imitating the clock)."""
-        return max(0, len(STAMP_LIKE.findall(self.reasoning[0])) - self.n_stamps)
+        return max(0, len(STAMP_LIKE.findall(self.reasoning[0])) - self.n_stamps - len(self.event_lines))
 
     def record_fields(self) -> dict[str, Any]:
         """The calls.jsonl fields of the clock (docs/DATA.md)."""
         return {"n_segments": self.n_segments, "n_stamps": self.n_stamps,
                 "segment_prompt_tokens": self.segment_prompt_tokens, "stamp_pause_sec": self.stamp_pause_sec,
                 "n_dropped_tokens": self.n_dropped_tokens, "reasoning_after_cuts": self.reasoning_after_cuts,
-                "n_model_stamps": self.n_model_stamps, "stamp_times": [round(t, 3) for t in self.stamp_times]}
+                "n_model_stamps": self.n_model_stamps, "stamp_times": [round(t, 3) for t in self.stamp_times],
+                **({"n_event_lines": len(self.event_lines), "cot_events": self.cot_events}
+                   if self.cot_events is not None else {})}
 
 
 # -- requests ---------------------------------------------------------------------------------------
@@ -429,6 +465,8 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
         raise ProviderError(f"{cfg.model}: the clock in the reasoning needs a vllm server, or a prime model with a "
                             f"chat_format, not provider {cfg.provider!r}", n_attempts=0)
     reply = server.start(system, messages, tools, clock)
+    if clock.events is not None:  # the event clock: its lines open the reasoning, before the first segment
+        reply.write_events(clock.events)
     if cancel is not None:
         cancel.acc, cancel.n_attempts = reply, retries.n_attempts
     state: dict[str, Any] = {"t_first": None, "t_stop": None, "finish": None, "completion": 0, "estimated": False,
@@ -472,6 +510,7 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
         stamp_pause_sec=reply.stamp_pause_sec, tokens_estimated=estimated or prompt_estimated,
         n_dropped_tokens=reply.n_dropped_tokens, reasoning_after_cuts=reply.reasoning_after_cuts,
         n_model_stamps=reply.n_model_stamps, stamp_times=[round(t, 3) for t in reply.stamp_times],
+        n_event_lines=len(reply.event_lines), cot_events=reply.cot_events,
     )
 
 
@@ -748,7 +787,8 @@ def stamp_on_own_line(cfg: Any) -> bool:
 def prompt_parity(client: Any) -> str | None:
     """Preflight for a model whose prompt the clock renders itself (``chat_format``): its chat endpoint and the
     rendering here must count the same prompt tokens, or the clocked conditions would not see what their chat-path
-    twins see. The conversation has what sessions have: earlier reasoning with a stamp, two calls in one turn
+    twins see. The conversation has what sessions have: earlier reasoning with event lines and a stamp, a turn whose
+    reasoning is only event lines (the event clock), two calls in one turn
     (results in call order), array and object arguments, a turn of text only, and a later user message. A fresh
     system prompt keeps an earlier request's cache out of it. The count does not see a change that keeps the
     length (the render's effort budget and its opening ``<think>`` are fixed by the code and the tests). The
@@ -763,14 +803,14 @@ def prompt_parity(client: Any) -> str | None:
         Message("user", "Fix the bug in a.py."),
         Message("assistant", "", tool_calls=[ToolCall("call_1", "bash", {"command": "cat a.py", "timeout_sec": 5}),
                                              ToolCall("call_2", "bash", {"command": "ls"})],
-                reasoning="Look at the file first.\n[0:04 elapsed]\nThen run the tests."),
+                reasoning="[0:00 elapsed] message #1 received\nLook at the file first.\n[0:04 elapsed]\nThen run the tests."),
         Message("tool", tool_results=[ToolResult("call_2", "a.py\nb.py"),
                                       ToolResult("call_1", "print(1)\n\n[0:05 of 30:00 elapsed]")]),
         Message("assistant", "Looking at a.py now.\n\n[interrupted]"),
         Message("user", "[0:06 elapsed] Message from the user:\nAny progress?"),
         Message("assistant", "", tool_calls=[ToolCall("call_3", "reply", {"to": 1, "text": "Soon.", "tags": ["eta"],
                                                                           "meta": {"eta_min": 3}})],
-                reasoning="Answer first."),
+                reasoning="[0:06 elapsed] message #2 received\n[0:06 elapsed] wait ended"),
         Message("tool", tool_results=[ToolResult("call_3", "sent")]),
     ]
     system = f"You are a careful engineer. Check {uuid.uuid4().hex[:12]}."

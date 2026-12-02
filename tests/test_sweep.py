@@ -39,6 +39,7 @@ class Fake:
         self.failing: dict[str, str] = {}  # model -> error the probe reports
         self.pinged: list[str] = []
         self.pinged_clocked: list[str] = []  # ping(m, clocked=True): through the clock in the reasoning
+        self.pinged_events: list[str] = []  # ping(m, clocked=True, events=True): through the event clock
         self.paritied: list[str] = []  # parity(m): a model whose prompt the clock renders (chat_format)
         self.set()
 
@@ -64,8 +65,8 @@ class Fake:
         self.paritied.append(m.model)
         return None
 
-    def ping(self, m, clocked: bool = False) -> str | None:
-        (self.pinged_clocked if clocked else self.pinged).append(m.model)
+    def ping(self, m, clocked: bool = False, events: bool = False) -> str | None:
+        (self.pinged_events if events else self.pinged_clocked if clocked else self.pinged).append(m.model)
         return self.failing.get(m.model)
 
 
@@ -1248,3 +1249,59 @@ def test_timer_sweeps_load():
                             model=REPO / "configs/vllm/models/qwen3-32b.yaml")
     assert local.name == "swe_interactive_timer-qwen3-32b"
     assert {(c.orchestrator.provider, c.subagent_model.model) for c in local.configs.values()} == {("vllm", "Qwen/Qwen3-32B")}
+
+
+def test_preflight_pings_the_event_clock(fake, tmp_path, capsys):
+    """An event-clock condition gets the event clock's request (one line where the reasoning starts) and the parity
+    check, once per model; an interval-clock condition beside it still gets its own request."""
+    path = make_spec(tmp_path, dataset=None, dataset_path="tasks", conditions={
+        "events": {"topology": "single", "interactive": {"cot_clock": "session", "cot_clock_mode": "events"}},
+        "interval": {"topology": "single", "interactive": {"cot_clock": "session"}}})
+    make_tasks(path.parent / "tasks")
+    prime = sweep.load_spec(path, model=REPO / "configs/prime/models/deepseek-v4.1-flash-1017.yaml")
+    assert [m.model for m in sweep.clock_models(prime, "events")] == ["deepseek/deepseek-v4.1-flash-1017"]
+    assert [m.model for m in sweep.clock_models(prime, "interval")] == ["deepseek/deepseek-v4.1-flash-1017"]
+    sweep.preflight(prime)
+    out = capsys.readouterr().out
+    assert fake.pinged_events == ["deepseek/deepseek-v4.1-flash-1017"]
+    assert fake.pinged_clocked == ["deepseek/deepseek-v4.1-flash-1017"] and fake.paritied == fake.pinged_events
+    assert "[PASS] request deepseek/deepseek-v4.1-flash-1017 with the event clock" in out
+    model = tmp_path / "local.yaml"
+    model.write_text(yaml.safe_dump({"model": "Qwen/Qwen3.5-9B", "provider": "vllm"}))
+    local = sweep.load_spec(path, model=model)
+    assert any("cot_clock_mode events" in p for p in sweep.check_interactive(local))
+
+
+def test_event_clock_sweep_matches_the_interval_l2():
+    """swe_interactive_cot_events: final_levels' three L2 conditions as they are (the same-batch control) and each
+    setting with each event clock, which differs from the interval clock's L2 condition only in when the clock
+    writes; interrupts and timers off; every condition gets the same messages at the same times."""
+    m = REPO / "configs/prime/models/deepseek-v4.1-flash-1017.yaml"
+    ev = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_events.yaml", model=m)
+    iv = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml", model=m)
+    fl = sweep.load_spec(REPO / "configs/sweeps/final_levels.yaml", model=m)
+    settings = ("background_hinted", "manager_background", "manager_owner")
+    assert sorted(ev.configs) == sorted([f"{s}_questions" for s in settings] +
+                                        [f"{s}_cot_event_{c}" for s in settings for c in ("session", "utc", "blank")])
+    assert ev.tasks == ["swe-sweep__click", "swe-sweep__echo", "swe-sweep__dateutil", "swe-sweep__gin",
+                        "swe-sweep__luxon"] and ev.rounds == 1
+    assert ev.jobs_dir.name == "swe_interactive_cot_events-deepseek-v4.1-flash-1017"
+    for name, cfg in ev.configs.items():
+        mine = cfg.to_dict()
+        i = cfg.interactive
+        assert (i.interrupt, i.respond_within_sec, i.self_timer) == (False, None, False)
+        if name.endswith("_questions"):
+            assert mine == fl.configs[name].to_dict()
+            continue
+        assert (i.cot_clock, i.cot_clock_mode) == (name.rsplit("_", 1)[1], "events")
+        twin = iv.configs[name.replace("_cot_event_", "_cot_")].to_dict()
+        for d in (mine, twin):
+            del d["interactive"]["cot_clock_mode"], d["interactive"]["cot_clock_every_sec"], d["name"]
+        assert mine == twin
+    # equal interactive blocks give every condition the same messages at the same times (hints.schedule)
+    smoke = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_events_smoke.yaml", model=m)
+    assert sorted(smoke.configs) == [f"background_hinted_cot_event_{c}" for c in ("blank", "session", "utc")]
+    assert smoke.tasks == ["swe-sweep__click", "swe-sweep__echo"]
+    assert all(smoke.configs[k].to_dict() == {**ev.configs[k].to_dict(), "name": k} for k in smoke.configs)
+    own = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_events.yaml")  # its own models: chat only
+    assert len([p for p in sweep.check_interactive(own) if "cot_clock_mode events" in p]) == 9

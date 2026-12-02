@@ -1,0 +1,74 @@
+# Event clock in the reasoning (docs/DESIGN.md, *Clock in the reasoning*, *Event clock*): final_levels' L2 sessions
+# (*_questions: 30 minutes, a bug every 4 minutes, a status check after bugs 1, 3 and 5, 2 code questions after each
+# bug; replies, require_eta and snapshots on; interrupts and timers off; on Modal, 1 round) with a line per
+# orchestrator event (each of its tool calls starting and ending, each message or report it received) written where
+# each orchestrator call's reasoning starts (interactive.cot_clock_mode: events). L2 only. Three clocks:
+#   *_cot_event_session   "[3:12 elapsed] bash ended"
+#   *_cot_event_utc       "[05:35:54 UTC] bash ended"; the system prompt gives the session's start and end in UTC
+#   *_cot_event_blank     the same raw-completions decoding, nothing written (its prompt is the twin's)
+# plus the same-batch control without a clock: final_levels' *_questions as they are (Prime's chat endpoint).
+# Each <setting>_cot_event_<clock> is swe_interactive_cot_clock.yaml's <setting>_cot_<clock> with
+# cot_clock_mode events in place of a stamp every 5 s. The five tasks every DeepSeek batch ran (dayjs's grader fails
+# every state in Modal's rebuilt image). 12 jobs of 5 sessions (60). Needs a Prime model with a chat_format:
+#   mkdir -p jobs/swe_interactive_cot_events/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_events/hints/
+#   scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_events.yaml \
+#     --model configs/prime/models/deepseek-v4.1-flash-1017.yaml --jobs-at-once 12
+#   .venv/bin/subagents-bench fix-times configs/sweeps/swe_interactive_cot_events.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml
+#   .venv/bin/subagents-bench grade-answers configs/sweeps/swe_interactive_cot_events.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml
+#   scripts/analyze.sh jobs/swe_interactive_cot_events-deepseek-v4.1-flash-1017
+extends: configs/sweeps/final_levels.yaml
+inherit_conditions: false
+name: swe_interactive_cot_events
+tasks: [swe-sweep__click, swe-sweep__echo, swe-sweep__dateutil, swe-sweep__gin, swe-sweep__luxon]
+
+conditions:
+  # no clock: final_levels' L2 conditions as they are (the same-batch control)
+  background_hinted_questions:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: {status_every: 2, questions_per_interval: 2}
+  manager_background_questions:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: {status_every: 2, questions_per_interval: 2}
+  manager_owner_questions:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, availability_hint: true, owner_hint: true,
+               max_children: 10}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: {status_every: 2, questions_per_interval: 2}
+  # the event clock
+  background_hinted_cot_event_session:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: &session {status_every: 2, questions_per_interval: 2, cot_clock: session, cot_clock_mode: events}
+  manager_background_cot_event_session:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: *session
+  manager_owner_cot_event_session:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, availability_hint: true, owner_hint: true,
+               max_children: 10}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: *session
+  background_hinted_cot_event_utc:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: &utc {status_every: 2, questions_per_interval: 2, cot_clock: utc, cot_clock_mode: events}
+  manager_background_cot_event_utc:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: *utc
+  manager_owner_cot_event_utc:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, availability_hint: true, owner_hint: true,
+               max_children: 10}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: *utc
+  background_hinted_cot_event_blank:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: &blank {status_every: 2, questions_per_interval: 2, cot_clock: blank, cot_clock_mode: events}
+  manager_background_cot_event_blank:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: *blank
+  manager_owner_cot_event_blank:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, availability_hint: true, owner_hint: true,
+               max_children: 10}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: *blank

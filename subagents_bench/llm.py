@@ -104,6 +104,10 @@ class LLMResponse:
     reasoning_after_cuts: list[int] = field(default_factory=list)  # reasoning tokens after each stop (docs/DATA.md)
     n_model_stamps: int = 0  # stamp-like lines the model wrote itself
     stamp_times: list[float] = field(default_factory=list)  # when the harness wrote each stamp (unix time)
+    # The event clock (cot_clock_mode events): the lines written where the reasoning started (0 for blank), and the
+    # events the call took ([{t, event}], blank's too); None: not an event-clock call.
+    n_event_lines: int = 0
+    cot_events: list[dict[str, Any]] | None = None
 
 
 class LLMError(Exception):

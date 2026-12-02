@@ -589,6 +589,34 @@ check runs once `--model` has replaced them: `sweep` refuses a clocked condition
 it starts any job, preflight reports it, makes one clocked request and checks the prompt, and the session checks
 it again.
 
+**Event clock.** `interactive.cot_clock_mode: events` (default `interval`, the clock above) writes the time at
+every new thing the orchestrator does or receives instead of every few seconds of reasoning: each of its tool
+calls starting and ending (the `wait` after a turn without a tool call too), each user message delivered to it
+(`message #N received`, never its kind or text) and each subagent report (`report from sub-3 received`), plus,
+when they are on, a timer going off and a response being interrupted. Each is a line "<stamp> <label>" in the
+interval clock's stamp form (`[13:20 elapsed] bash ended`, `[05:48:40 UTC] message #9 received`), and every line
+since the orchestrator's previous call is written, in time order, where its next call's reasoning starts (after
+`<think>`), before the first segment: the request every continuation already sends, with no stop, no pause and no
+extra request (`CotClock.every_sec` is infinite). At L2 (no interrupts or timers; messages and reports delivered
+only between steps; the orchestrator's tools run only between its calls) every event happens between calls, so
+nothing is written while the model thinks; writing a message that came due mid-call would be a notification the
+no-clock twin and the interval clock never get. The lines are prompt, not the model's: they are never counted in
+`completion_tokens` or `reasoning_tokens` and do not spend the output budget; `prompt_tokens` (one segment: what
+Prime reports) includes them. They stay in the reasoning kept for later turns (DeepSeek-V4.1 keeps every turn's
+reasoning with tools), so a reply that did not reason is rendered as `<think>[13:20 elapsed] wait ended</think>`.
+Labels are fixed lowercase text (tool names from the session's tool specs, else `unknown tool`; integer message
+ids; agent ids of a fixed form), checked when written, since Prime reads special tokens in prompt text. blank
+takes the events and writes nothing (its prompt is the no-clock twin's): session or UTC minus blank is the lines
+and the system prompt's paragraph alone, blank minus the chat twin the raw decoding path. calls.jsonl records
+`n_event_lines` and `cot_events` (every event the call took, blank's too); `n_model_stamps` leaves the lines out.
+Writing where the reasoning starts is what made Qwen3.5 end its reasoning (900b13b), so it runs only on Prime with
+a chat_format (DeepSeek-V4.1), and a smoke checks the share of calls without reasoning against blank before a
+batch. A message interrupt drops the partial reply and its lines, so its events open the next call again; a timer
+interrupt keeps the partial turn. The lines name messages by `#N`, so the analysis's bug acknowledgements
+(`requests._acks`) skip each turn's first `n_event_lines` lines. `configs/sweeps/swe_interactive_cot_events.yaml`
+runs it at L2 only, as the interval clock's L2 runs (the same three settings, five tasks and messages), with
+final_levels' `*_questions` as the same-batch control.
+
 **Background subagents.** With `subagent.spawn_mode: background` (parallel
 strategy only), `spawn_subagents` starts each granted instruction on a pool
 of `max_concurrent` threads and returns at once, naming the subagents;

@@ -39,13 +39,17 @@ With ``interactive.cot_clock`` (docs/DESIGN.md, *Clock in the reasoning*; a vllm
 ``chat_format``), every orchestrator call is decoded in segments with the time written into its reasoning
 (:mod:`subagents_bench.cot_clock`) about every ``cot_clock_every_sec`` of reasoning, as time since the session
 started or UTC; a paragraph at the end of the system prompt says so. ``blank`` decodes the same segments and
-writes nothing.
+writes nothing. With ``cot_clock_mode: events`` (*Event clock*) the time is written at every new thing the
+orchestrator does or receives instead: a line per event since its previous call (each of its tool calls starting
+and ending, each message or report delivered to it) where its next call's reasoning starts, with no stops.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
 import json
+import math
 import re
 import threading
 import time
@@ -60,8 +64,9 @@ from .hints import Hint, answered_by_text
 from .llm import (BillingError, CallCancel, CallInterrupted, ChatClient, LLMError, Message, ToolCall, ToolResult,
                   ToolSpec)
 from .orchestrator import SPAWN_SPEC, Orchestrator
-from .prompts import (FIRST_HINT, REPORT_EVENT, REPORTED_SCOPE, USER_EVENT, WAIT_RESULT, clock, cot_clock_note,
-                      cot_stamp, interactive_note, interactive_prompt, partial_turn, request_text, timer_event)
+from .prompts import (COT_EVENT, FIRST_HINT, REPORT_EVENT, REPORTED_SCOPE, UNKNOWN_TOOL, USER_EVENT, WAIT_RESULT,
+                      clock, cot_clock_note, cot_events_note, cot_stamp, interactive_note, interactive_prompt,
+                      partial_turn, request_text, timer_event)
 from .records import EpisodeRecorder
 from .snapshots import Snapshotter
 from .subagent import Dispatch, DispatchResult, Runtime, new_dispatch, run_dispatch
@@ -164,6 +169,11 @@ class InteractiveOrchestrator(Orchestrator):
         self.timers = Timers(rec, self.cv) if timers else None
         self._interrupt = self._interrupt_rule if self.timers is not None else \
             self._interrupt_due if self.icfg.interrupt else None
+        # the event clock (cot_clock_mode events): the orchestrator's events since its last call, taken by the next
+        self._events: list[tuple[float, str]] | None = None
+        self._events_lock = threading.Lock()
+        self._taken: list[tuple[float, str]] = []  # the last call's events, put back if a message interrupt drops it
+        self._tool_names: set[str] = set()
 
     # -- the session -------------------------------------------------------------------------
 
@@ -198,6 +208,7 @@ class InteractiveOrchestrator(Orchestrator):
                                                              n_items=max(1, len(h.items)),
                                                              within=self.icfg.respond_within_sec))
                 self._hint_record(h, self.t0, 1)
+                self._event(self.t0, self._message_label(h))
                 self.next_hint = 1
             else:
                 first = instruction + note
@@ -245,11 +256,45 @@ class InteractiveOrchestrator(Orchestrator):
 
     def _start_cot_clock(self) -> None:
         """The clock in the reasoning, from the session's start: the stamps, and the system prompt's paragraph
-        about them (none for blank; the UTC clock names the session's start and end)."""
+        about them (none for blank; the UTC clock names the session's start and end). The event clock
+        (``cot_clock_mode`` events) writes no stamps while the model thinks: each call's reasoning opens with a line
+        per event since the previous call (``_call_clock``), fed by the orchestrator's tool records and deliveries."""
         kind, t0 = self.icfg.cot_clock, self.t0
+        if self.icfg.cot_clock_mode == "events":
+            self.cot_clock = CotClock(stamp=lambda t: cot_stamp(kind, t, t0), every_sec=math.inf, events=())
+            self.system += cot_events_note(kind, t0, self.icfg.wall_clock_sec, interrupts=self._interrupt is not None)
+            self._events = []
+            self._tool_names = {s.name for s in self.specs}
+            self.rec.add_tool_listener(self._on_tool_record)
+            return
         self.cot_clock = CotClock(stamp=lambda t: cot_stamp(kind, t, t0), every_sec=self.icfg.cot_clock_every_sec)
         self.system += cot_clock_note(kind, self.icfg.cot_clock_every_sec, t0, self.icfg.wall_clock_sec,
                                       own_line=stamp_on_own_line(self.cfg.orchestrator))
+
+    def _event(self, t: float, label: str) -> None:
+        """One event for the event clock's next line (a no-op without it)."""
+        with self._events_lock:
+            if self._events is not None:
+                self._events.append((t, label))
+
+    def _on_tool_record(self, r: dict[str, Any]) -> None:
+        """The event clock: each of the orchestrator's own tool calls starting and ending (subagents' never)."""
+        if r.get("role") != "orchestrator" or r.get("agent_id") != self.who.agent_id:
+            return
+        name = r["name"] if r.get("name") in self._tool_names else UNKNOWN_TOOL
+        self._event(r["t_start"], COT_EVENT["tool_start"].format(tool=name))
+        self._event(r["t_end"], COT_EVENT["tool_end"].format(tool=name))
+
+    def _call_clock(self) -> Any:
+        """The clock for this step's call: with the event clock, the events since the last call (in time order,
+        taken from the queue), which open this call's reasoning."""
+        if self._events is None or self.cot_clock is None:
+            return self.cot_clock
+        with self._events_lock:
+            taken, self._events = self._events, []
+        taken.sort(key=lambda e: e[0])  # stable: same-time events keep the order they came in
+        self._taken = taken
+        return dataclasses.replace(self.cot_clock, events=tuple(taken))
 
     def _on_deadline(self) -> None:
         self.deadline_hit = True
@@ -288,6 +333,8 @@ class InteractiveOrchestrator(Orchestrator):
             self._report_record(d, r, t_end, None, None)
         if self.timers is not None:
             self.timers.close()
+        if self._events is not None:
+            self.rec.remove_tool_listener(self._on_tool_record)
         self.rec.update(n_elided_results=self.n_elided)
 
     def _nothing_left(self) -> bool:
@@ -349,11 +396,24 @@ class InteractiveOrchestrator(Orchestrator):
         return "message" if self.icfg.interrupt and self._interrupt_due(call) else False
 
     def _on_interrupted(self, e: CallInterrupted, call_id: str | None, step: int) -> None:
-        """A timer interrupt keeps the partial reply as an assistant turn (``partial_turn``)."""
+        """A timer interrupt keeps the partial reply as an assistant turn (``partial_turn``). With the event clock,
+        the call's lines are never kept (a message interrupt drops the reply; a timer interrupt's kept turn is
+        visible text, where they would read as the model's own): its events open the next call again, then the
+        interrupt."""
         cancel = getattr(e, "cancel", None)
+        if self._events is not None:
+            with self._events_lock:
+                self._events[:0] = self._taken
+                self._events.append((time.time(), COT_EVENT["interrupted"]))
+            self._taken = []
         if self.timers is None or cancel is None or cancel.cause != "timer":
             return
-        kept = partial_turn(*cancel.streamed(), self.cfg.tools.max_output_chars)
+        reasoning, text = cancel.streamed()
+        lines = getattr(cancel.acc, "event_lines", None) or []
+        prefix = "".join(f"{line}\n" for line in lines)
+        if prefix and reasoning.startswith(prefix):  # the event clock's lines: not what the model streamed
+            reasoning = reasoning[len(prefix):]
+        kept = partial_turn(reasoning, text, self.cfg.tools.max_output_chars)
         if kept:
             turn = Message("assistant", kept)
             self._add(turn, call_id)
@@ -369,11 +429,15 @@ class InteractiveOrchestrator(Orchestrator):
             if self._wait(None) == "idle":
                 self.idle = True
         finally:
+            t_end = time.time()
             self.rec.write("tools", {
                 **self.who.fields(), "step": step, "call_id": steps[-1]["call_id"] if steps else None, "name": "wait",
-                "t_start": t, "t_end": time.time(), "exit_code": None, "timed_out": False, "is_error": False,
+                "t_start": t, "t_end": t_end, "exit_code": None, "timed_out": False, "is_error": False,
                 "output_chars": 0, "tool_call_id": None, "arguments": {"implicit": True},
             })
+            # a record the tool listener never sees: the event clock's lines for it come from here
+            self._event(t, COT_EVENT["tool_start"].format(tool="wait"))
+            self._event(t_end, COT_EVENT["tool_end"].format(tool="wait"))
 
     # -- the inbox ---------------------------------------------------------------------------
 
@@ -409,6 +473,12 @@ class InteractiveOrchestrator(Orchestrator):
                                                      steps=r.steps_used, instruction=truncate(d.instruction, 300),
                                                      report=body)))
         text = "\n\n".join(p for _, p in sorted(parts, key=lambda x: x[0]))
+        if self._events is not None:  # the event clock: each delivery at its delivery time, in the text's order
+            labels = [(t.t_fire, COT_EVENT["timer"]) for t in fired] + \
+                [(self.t0 + h.t_offset, self._message_label(h)) for h in hints] + \
+                [(t_end, COT_EVENT["report"].format(agent=self._agent_label(d.agent_id))) for d, _, t_end in done]
+            for _, label in sorted(labels, key=lambda x: x[0]):
+                self._event(now, label)
         if self.messages and self.messages[-1].role == "user":  # keep user/assistant turns alternating
             prev = self.messages[-1]
             self.messages[-1] = Message("user", f"{prev.content}\n\n{text}")
@@ -445,6 +515,16 @@ class InteractiveOrchestrator(Orchestrator):
                 "reference": q.answer if q else None, "target_msg_id": h.target, "msg_index": h.index,
                 "item": k if bug else None, "subtask_ids": [x.id for x, _ in items] if bug else None,
             })
+
+    @staticmethod
+    def _message_label(h: Hint) -> str:
+        """The event clock's line for a delivered user message: its id, never its kind or text."""
+        return COT_EVENT["message"].format(id=int(h.msg_id)) if h.msg_id is not None else COT_EVENT["message_no_id"]
+
+    @staticmethod
+    def _agent_label(agent_id: str) -> str:
+        """A subagent's id for an event line ("sub-3"), or "subagent" if it is not of that fixed form."""
+        return agent_id if re.fullmatch(r"[a-z0-9_-]+", agent_id or "") else "subagent"
 
     def _interrupt_due(self, call: CallCancel) -> bool:
         """Abort the orchestrator's call in progress: a user message (any kind; subagent reports never
