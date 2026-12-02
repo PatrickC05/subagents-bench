@@ -33,6 +33,10 @@ SUFFIX = {"L0": "baseline", "L1": "eta", "L2": "questions", "L3": "urgent"}
     ("single_eta_x", (None, None)), ("", (None, None)), (None, (None, None)),
     ("background_hinted_cot_session", ("background_hinted (session clock)", "L2")),
     ("manager_owner_cot_blank", ("manager_owner (blank clock)", "L2")), ("single_cot_wall", (None, None)),
+    ("manager_owner_baseline_cot_utc", ("manager_owner (utc clock)", "L0")),
+    ("background_hinted_eta_cot_session", ("background_hinted (session clock)", "L1")),
+    ("manager_background_questions_cot_blank", ("manager_background (blank clock)", "L2")),
+    ("manager_owner_eta_cot_wall", (None, None)),
 ])
 def test_setting_level(condition, want):
     assert setting_level(condition) == want
