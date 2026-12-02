@@ -595,8 +595,8 @@ calls starting and ending (the `wait` after a turn without a tool call too), eac
 (`message #N received`, never its kind or text) and each subagent report (`report from sub-3 received`), plus,
 when they are on, a timer going off and a response being interrupted. Each is a line "<stamp> <label>" in the
 interval clock's stamp form (`[13:20 elapsed] bash ended`, `[05:48:40 UTC] message #9 received`), and every line
-since the orchestrator's previous call is written, in time order, where its next call's reasoning starts (after
-`<think>`), before the first segment: the request every continuation already sends, with no stop, no pause and no
+since the orchestrator's previous call is written, in time order and followed by a blank line, where its next
+call's reasoning starts (after `<think>`), before the first segment: the request every continuation already sends, with no stop, no pause and no
 extra request (`CotClock.every_sec` is infinite). At L2 (no interrupts or timers; messages and reports delivered
 only between steps; the orchestrator's tools run only between its calls) every event happens between calls, so
 nothing is written while the model thinks; writing a message that came due mid-call would be a notification the
@@ -611,7 +611,9 @@ and the system prompt's paragraph alone, blank minus the chat twin the raw decod
 `n_event_lines` and `cot_events` (every event the call took, blank's too); `n_model_stamps` leaves the lines out.
 Writing where the reasoning starts is what made Qwen3.5 end its reasoning (900b13b), so it runs only on Prime with
 a chat_format (DeepSeek-V4.1), and a smoke checks the share of calls without reasoning against blank before a
-batch. A message interrupt drops the partial reply and its lines, so its events open the next call again; a timer
+batch. In the first smoke DeepSeek did the opposite: it went on writing event lines of its own (events that did not
+happen) after a block that ended without a blank line, in 2 of 4 sessions, so the block ends with one and the
+system prompt's paragraph says never to write such lines. A message interrupt drops the partial reply and its lines, so its events open the next call again; a timer
 interrupt keeps the partial turn. The lines name messages by `#N`, so the analysis's bug acknowledgements
 (`requests._acks`) skip each turn's first `n_event_lines` lines. `configs/sweeps/swe_interactive_cot_events.yaml`
 runs it at L2 only, as the interval clock's L2 runs (the same three settings, five tasks and messages), with

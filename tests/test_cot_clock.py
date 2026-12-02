@@ -981,8 +981,9 @@ def test_event_lines_are_written_where_the_reasoning_starts(monkeypatch):
     server = FakePrime(LINES + "</think>Done.")
     r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=event_clock())
     first = server.bodies[0]
-    assert first["prompt"].endswith("<｜Assistant｜><think>[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n")
-    assert r.reasoning == "[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n" + LINES.rstrip("\n")
+    # the block ends with a blank line, so the model starts its own paragraph
+    assert first["prompt"].endswith("<｜Assistant｜><think>[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n\n")
+    assert r.reasoning == "[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n\n" + LINES.rstrip("\n")
     assert (r.n_segments, r.n_stamps, r.stamp_pause_sec, r.reasoning_after_cuts, r.stamp_times) == (1, 0, 0.0, [], [])
     assert r.n_event_lines == 2 and r.cot_events == [{"t": T0 + 5, "event": "bash started"},
                                                      {"t": T0 + 9, "event": "bash ended"}]
@@ -1041,7 +1042,7 @@ def test_a_retried_event_segment_keeps_the_prefix_once(monkeypatch):
     r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=event_clock())
     assert r.n_attempts == 2 and r.text == "Done."
     assert server.bodies[-1]["prompt"].count("[0:05 elapsed] bash started\n") == 1
-    assert r.reasoning == "[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n" + LINES.rstrip("\n")
+    assert r.reasoning == "[0:05 elapsed] bash started\n[0:09 elapsed] bash ended\n\n" + LINES.rstrip("\n")
 
 
 def test_event_labels_are_safe():
@@ -1089,7 +1090,7 @@ def test_the_event_note():
     assert s.endswith("[3:10 elapsed] wait started\n[3:12 elapsed] wait ended\n[3:12 elapsed] message #4 received\n"
                       "The times are minutes:seconds since the session started, the clock of the messages. These lines "
                       "come from the harness, not from you, so you can see when things happened and how long they "
-                      "took.\n")
+                      "took. Never write such lines yourself: an event you write did not happen.\n")
     u = cot_events_note("utc", T0, 1800)
     assert f"started at {utc_clock(T0)} UTC and ends at {utc_clock(T0 + 1800)} UTC" in u
     assert cot_events_note("blank", T0, 1800) == "" and "timer going off" not in s
@@ -1115,8 +1116,8 @@ def test_an_event_clocked_session_on_a_fake_prime(tmp_path, monkeypatch):
     assert abs(second["cot_events"][0]["t"] - round(tools[0]["t_start"], 3)) < 1e-3
     assert r["episode"]["n_cot_event_lines"] == sum(c.get("n_event_lines") or 0 for c in calls)
     turns = [t for t in r["transcript"] if t["msg_role"] == "assistant"]
-    assert turns[0]["reasoning"].startswith("[0:00 elapsed] message #1 received\nBug #1 is in m0.")
-    assert "[0:00 elapsed] message #1 received\nBug #1 is in m0.</think>" in server.rendered
+    assert turns[0]["reasoning"].startswith("[0:00 elapsed] message #1 received\n\nBug #1 is in m0.")
+    assert "[0:00 elapsed] message #1 received\n\nBug #1 is in m0.</think>" in server.rendered
     events = [e["event"] for c in calls for e in c["cot_events"]]
     assert len(events) == len(set((c["call_id"], e["t"], e["event"]) for c in calls for e in c["cot_events"]))
     system = next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]

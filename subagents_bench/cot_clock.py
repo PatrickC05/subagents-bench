@@ -134,7 +134,8 @@ class _Reply:
 
     def write_events(self, events: tuple[tuple[float, str], ...]) -> None:
         """The event clock: record the events, and write a line for each ("<stamp> <label>", none for blank) where
-        the reasoning starts, before the first segment. The lines are prompt, not the model's: they are never fed,
+        the reasoning starts, then a blank line, before the first segment (in the smoke, DeepSeek went on writing
+        lines of its own after a block that ended without one). The lines are prompt, not the model's: they are never fed,
         counted or stamped, so the reply's tokens, its output budget and its stops are the model's alone."""
         self.cot_events = [{"t": round(t, 3), "event": label} for t, label in events]
         if self.close_at is not None:  # no reasoning to write into (thinking off)
@@ -147,6 +148,8 @@ class _Reply:
                 line = f"{stamp} {label}"
                 self.gen += ("" if not self.gen or self.gen.endswith("\n") else "\n") + line + "\n"
                 self.event_lines.append(line)
+        if self.event_lines:  # a blank line ends the block: the model starts its own paragraph, not one more line
+            self.gen += "\n"
 
     @property
     def reasoning(self) -> list[str]:

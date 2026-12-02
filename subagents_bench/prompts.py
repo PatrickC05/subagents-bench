@@ -529,7 +529,7 @@ When you start to think, the harness first writes into your reasoning a line for
 your last turn, with its time, each on a line of its own: {what}. For example:
 {example}
 The times are {meaning}. These lines come from the harness, not from you, so you can see when things happened and \
-how long they took.
+how long they took. Never write such lines yourself: an event you write did not happen.
 """
 COT_EVENTS_WHAT = "each of your tool calls starting and ending, and each message or subagent report reaching you"
 COT_EVENTS_WHAT_INTERRUPTS = ("each of your tool calls starting and ending, each message or subagent report reaching "
