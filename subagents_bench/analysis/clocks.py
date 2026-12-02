@@ -8,7 +8,8 @@ interval clock's, final_levels' and the event clock's); its ``messages.csv`` and
 
 **Arms.** A batch is named for its harness (``interval``: ``interactive.cot_clock_mode`` interval; ``event``: events)
 and lists its sweeps; only those count, each in one batch. A valid L2 session of such a sweep is in (batch, base
-setting, arm): arm ``session``, ``utc`` or ``blank`` for a clock condition of the batch's own harness
+setting, arm): arm ``session``, ``utc``, ``blank`` or ``labels`` (the event clock's lines without their times) for
+a clock condition of the batch's own harness
 (``levels.clock_of``), ``none`` for the no-clock ``<setting>_questions``; anything else (another level, the other
 harness's clock) is left out. Its question rows count when answered with a known ``think_sec`` (``requests.py``;
 NaN for records written before ``t_reasoning_end`` existed).
@@ -21,8 +22,9 @@ call's first chunk, Prime's load; ``n_questions`` empty).
 **Rows**, per batch, scope (each base setting, descriptive, and ``pooled`` over them) and metric: ``kind`` ``arm``
 (``term`` the arm) with its ``n_sessions`` and ``n_questions``; ``kind`` ``contrast``, one arm's mean less another's
 (``term`` ``session-blank`` and ``utc-blank``: the text written, with its system-prompt paragraph; ``blank-none``: the
-raw decoding path, with the interval clock's stops; ``session-none`` and ``utc-none``: the total), with the n's of
-both arms summed. Batch ``event-interval``: each contrast in event less the same contrast in interval (a difference in
+raw decoding path, with the interval clock's stops; ``session-none`` and ``utc-none``: the total; with labels,
+``labels-blank``: the lines' text without any time, ``session-labels`` and ``utc-labels``: the times themselves, and
+``labels-none``), with the n's of both arms summed. Batch ``event-interval``: each contrast in event less the same contrast in interval (a difference in
 differences), and the ``none`` arm's mean in event less in interval (``kind`` ``arm``: drift between the batches).
 The raw levels of the two batches are not compared otherwise: they ran at different times and at different doses.
 
@@ -47,8 +49,9 @@ from .levels import SETTINGS, _flag, clock_of, setting_level
 
 BATCHES = ("interval", "event")  # a batch's name is its harness (levels.clock_of)
 CROSS = "event-interval"
-ARMS = ("none", "blank", "session", "utc")
-CONTRASTS = (("session", "blank"), ("utc", "blank"), ("blank", "none"), ("session", "none"), ("utc", "none"))
+ARMS = ("none", "blank", "session", "utc", "labels")  # labels: the event clock's lines without their times
+CONTRASTS = (("session", "blank"), ("utc", "blank"), ("blank", "none"), ("session", "none"), ("utc", "none"),
+             ("labels", "blank"), ("session", "labels"), ("utc", "labels"), ("labels", "none"))
 QUESTION_METRICS = ("think_sec", "think_net_sec", "answer_think_sec", "think_zero")
 SESSION_METRICS = ("orch_latency_median_sec",)
 METRICS = (*QUESTION_METRICS, *SESSION_METRICS)

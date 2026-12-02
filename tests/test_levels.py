@@ -564,6 +564,8 @@ def test_event_clock_names():
     assert setting_level("manager_owner_cot_event_utc") == ("manager_owner (utc event clock)", "L2")
     assert setting_level("background_hinted_cot_event_session") == ("background_hinted (session event clock)", "L2")
     assert setting_level("manager_background_cot_event_blank") == ("manager_background (blank event clock)", "L2")
+    assert setting_level("manager_owner_cot_event_labels") == ("manager_owner (labels event clock)", "L2")
+    assert clock_of("background_hinted_cot_event_labels") == ("background_hinted", "event", "labels")
     assert setting_level("background_hinted_cot_session") == ("background_hinted (session clock)", "L2")
     assert setting_level("manager_background_questions") == ("manager_background", "L2")
     assert setting_level("manager_owner_eta_cot_event_utc") == ("manager_owner (utc event clock)", "L1")

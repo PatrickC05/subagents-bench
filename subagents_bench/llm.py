@@ -108,6 +108,7 @@ class LLMResponse:
     # events the call took ([{t, event}], blank's too); None: not an event-clock call.
     n_event_lines: int = 0
     cot_events: list[dict[str, Any]] | None = None
+    n_model_event_lines: int = 0  # lines of the model's own reasoning that read as event lines (event clock only)
 
 
 class LLMError(Exception):

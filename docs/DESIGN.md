@@ -607,8 +607,13 @@ reasoning with tools), so a reply that did not reason is rendered as `<think>[13
 Labels are fixed lowercase text (tool names from the session's tool specs, else `unknown tool`; integer message
 ids; agent ids of a fixed form), checked when written, since Prime reads special tokens in prompt text. blank
 takes the events and writes nothing (its prompt is the no-clock twin's): session or UTC minus blank is the lines
-and the system prompt's paragraph alone, blank minus the chat twin the raw decoding path. calls.jsonl records
-`n_event_lines` and `cot_events` (every event the call took, blank's too); `n_model_stamps` leaves the lines out.
+and the system prompt's paragraph alone, blank minus the chat twin the raw decoding path. `cot_clock: labels` (event
+clock only) writes the same lines without their times (`bash ended`), with the paragraph less everything about time
+(`## Events`): suggested on PR #5 after the first smoke, where the lines made the orchestrator reason on almost every
+call whatever their times, so session or UTC minus labels is knowing the time, labels minus blank having text where
+the reasoning starts. calls.jsonl records `n_event_lines` and `cot_events` (every event the call took, blank's too)
+and `n_model_event_lines` (lines of the model's own that read as event lines, timed or not); `n_model_stamps` leaves
+the lines out.
 Writing where the reasoning starts is what made Qwen3.5 end its reasoning (900b13b), so it runs only on Prime with
 a chat_format (DeepSeek-V4.1), and a smoke checks the share of calls without reasoning against blank before a
 batch. In the first smoke DeepSeek did the opposite: it went on writing event lines of its own (events that did not

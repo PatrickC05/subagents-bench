@@ -417,7 +417,7 @@ def health_trial(tmp_path, key=True):
         return c
 
     calls = [call("c1", 10, 11, 15, 50, n_event_lines=2, stamp_pause_sec=1.5),
-             call("c2", 100, 100.5, None, 0, n_event_lines=3, n_model_stamps=1),
+             call("c2", 100, 100.5, None, 0, n_event_lines=3, n_model_stamps=1, n_model_event_lines=2),
              call("c3", 600, 602, None, 0, n_event_lines=1),
              call("c4", 700, 703, 710, None),  # no reasoning count: left out of the shares
              call("cut", 800, 801, None, 0, error="interrupted", n_event_lines=4, n_model_stamps=5),
@@ -439,6 +439,7 @@ def test_clock_health_columns(tmp_path, analysis):
     assert (row["orch_zero_reasoning_frac_h1"], row["orch_zero_reasoning_frac_h2"]) == (0.5, 1.0)
     assert row["orch_think_mean_sec"] == pytest.approx((4 + 0 + 0 + 7) / 4)  # no reasoning: 0
     assert (row["orch_event_lines"], row["orch_model_stamps"], row["orch_stamp_pause_sec"]) == (6, 1, 1.5)
+    assert row["orch_model_event_lines"] == 2
     assert (row["orch_latency_median_sec"], row["orch_reply_stamps"]) == (pytest.approx(1.5), 2)
     old = episode_row(health_trial(tmp_path, key=False), {})
     assert math.isnan(old["orch_think_mean_sec"]) and old["orch_zero_reasoning_frac"] == pytest.approx(2 / 3)
@@ -472,7 +473,8 @@ def contrast_frames():
         ("fl", "questions"): ([10, 20], [60]), ("clk", "cot_blank"): ([10], [30]),
         ("clk", "cot_session"): ([40], [40, 40]), ("clk", "cot_utc"): ([0, 30], [30]),
         ("ev", "questions"): ([20], [40]), ("ev", "cot_event_blank"): ([20], [20]),
-        ("ev", "cot_event_session"): ([80], [60, 70]), ("ev", "cot_event_utc"): ([20], [40])}
+        ("ev", "cot_event_session"): ([80], [60, 70]), ("ev", "cot_event_utc"): ([20], [40]),
+        ("ev", "cot_event_labels"): ([30], [30])}
     for (sweep, suffix), (a, b) in arms.items():
         session(sweep, f"background_hinted_{suffix}", f"{sweep}-{suffix}-a", "task-a", a, latency=2.0)
         session(sweep, f"background_hinted_{suffix}", f"{sweep}-{suffix}-b", "task-b", b, latency=4.0)
@@ -503,7 +505,7 @@ def test_clock_contrasts(tmp_path, capsys):
         assert clocks.arm_of(sweep, cond, BATCHES) is None, (sweep, cond)
     msgs, eps = contrast_frames()
     sessions = clocks.session_table(msgs, eps, BATCHES)
-    assert len(sessions) == 24 and not sessions["session"].str.startswith("x").any()
+    assert len(sessions) == 26 and not sessions["session"].str.startswith("x").any()
     t = clocks.contrast_table(sessions)
     assert list(t.columns) == list(clocks.COLUMNS)
 
@@ -526,6 +528,11 @@ def test_clock_contrasts(tmp_path, capsys):
     cross = get(clocks.CROSS, "session-blank")
     assert cross["estimate"] == pytest.approx(en["estimate"] - sb["estimate"]) and cross["n_sessions"] == 8
     assert get(clocks.CROSS, "none")["estimate"] == 0  # the drift check: 30 s in both
+    # labels (the event clock's lines without their times): its own contrasts, in the event batch only
+    assert (get("event", "labels")["estimate"], get("event", "labels-blank")["estimate"]) == (30, 10)
+    assert (get("event", "session-labels")["estimate"], get("event", "utc-labels")["estimate"]) == (40, 0)
+    assert get("event", "labels-none")["estimate"] == 0
+    assert not t["term"].str.contains("labels")[t["batch"].isin(["interval", clocks.CROSS])].any()
     pooled = get("interval", "session-none", scope=clocks.POOLED)
     assert pooled["estimate"] == pytest.approx((120 + 60) / 5 - (90 + 20) / 5) and pooled["n_sessions"] == 8
     mo = t[(t["scope"] == "manager_owner") & (t["metric"] == "think_sec")]

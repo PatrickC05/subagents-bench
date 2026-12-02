@@ -371,7 +371,7 @@ INTERRUPTED_TURN = "{body}\n\n[interrupted]"
 # Clock in the reasoning (interactive.cot_clock; docs/DESIGN.md, *Clock in the reasoning*): the line written into
 # the orchestrator's reasoning, and a paragraph at the end of its system prompt (only with stamps, so the prompt
 # of every other condition, the blank control included, stays as it was)
-COT_STAMP = {"session": "[{elapsed} elapsed]", "utc": "[{utc} UTC]", "blank": ""}
+COT_STAMP = {"session": "[{elapsed} elapsed]", "utc": "[{utc} UTC]", "blank": "", "labels": ""}  # labels: no time
 COT_CLOCK = """
 ## Clock
 While you think, the time is written into your reasoning about every {every:g} seconds, {where} like \
@@ -531,6 +531,17 @@ your last turn, with its time, each on a line of its own: {what}. For example:
 The times are {meaning}. These lines come from the harness, not from you, so you can see when things happened and \
 how long they took. Never write such lines yourself: an event you write did not happen.
 """
+# labels (the event clock's control for the text itself): the same lines and paragraph without any time
+COT_EVENT_LABELS = """
+## Events
+When you start to think, the harness first writes into your reasoning a line for each thing that happened since \
+your last turn, each on a line of its own: {what}. For example:
+wait started
+wait ended
+message #4 received
+These lines come from the harness, not from you, so you can see what happened. Never write such lines yourself: an \
+event you write did not happen.
+"""
 COT_EVENTS_WHAT = "each of your tool calls starting and ending, and each message or subagent report reaching you"
 COT_EVENTS_WHAT_INTERRUPTS = ("each of your tool calls starting and ending, each message or subagent report reaching "
                               "you, a timer going off and your response being interrupted")
@@ -541,8 +552,10 @@ COT_EVENTS_MEANING = {
 
 
 def cot_events_note(kind: str, t0: float, wall_clock_sec: float, interrupts: bool = False) -> str:
-    """The system prompt's paragraph about the event clock's lines ("" for blank, which writes none). ``interrupts``:
-    message interrupts or timers are on, so their lines can come too."""
+    """The system prompt's paragraph about the event clock's lines ("" for blank, which writes none; labels's has no
+    time). ``interrupts``: message interrupts or timers are on, so their lines can come too."""
+    if kind == "labels":
+        return COT_EVENT_LABELS.format(what=COT_EVENTS_WHAT_INTERRUPTS if interrupts else COT_EVENTS_WHAT)
     if kind not in COT_EVENTS_MEANING:
         return ""
     meaning = COT_EVENTS_MEANING[kind].format(start=utc_clock(t0), end=utc_clock(t0 + wall_clock_sec))

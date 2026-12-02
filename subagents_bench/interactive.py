@@ -261,7 +261,8 @@ class InteractiveOrchestrator(Orchestrator):
         per event since the previous call (``_call_clock``), fed by the orchestrator's tool records and deliveries."""
         kind, t0 = self.icfg.cot_clock, self.t0
         if self.icfg.cot_clock_mode == "events":
-            self.cot_clock = CotClock(stamp=lambda t: cot_stamp(kind, t, t0), every_sec=math.inf, events=())
+            self.cot_clock = CotClock(stamp=lambda t: cot_stamp(kind, t, t0), every_sec=math.inf, events=(),
+                                      bare=kind == "labels")
             self.system += cot_events_note(kind, t0, self.icfg.wall_clock_sec, interrupts=self._interrupt is not None)
             self._events = []
             self._tool_names = {s.name for s in self.specs}
@@ -412,7 +413,7 @@ class InteractiveOrchestrator(Orchestrator):
         lines = getattr(cancel.acc, "event_lines", None) or []
         prefix = "".join(f"{line}\n" for line in lines)
         if prefix and reasoning.startswith(prefix):  # the event clock's lines: not what the model streamed
-            reasoning = reasoning[len(prefix):]
+            reasoning = reasoning[len(prefix):].removeprefix("\n")  # and the blank line after them
         kept = partial_turn(reasoning, text, self.cfg.tools.max_output_chars)
         if kept:
             turn = Message("assistant", kept)

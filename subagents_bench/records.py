@@ -246,7 +246,8 @@ class EpisodeRecorder:
                 "stamp_pause_sec": r.stamp_pause_sec, "n_dropped_tokens": r.n_dropped_tokens,
                 "reasoning_after_cuts": r.reasoning_after_cuts, "n_model_stamps": r.n_model_stamps,
                 "stamp_times": r.stamp_times,
-                **({"n_event_lines": r.n_event_lines, "cot_events": r.cot_events} if r.cot_events is not None else {})}
+                **({"n_event_lines": r.n_event_lines, "cot_events": r.cot_events,
+                    "n_model_event_lines": r.n_model_event_lines} if r.cot_events is not None else {})}
                if r.n_segments else {}),
         })
         if r.prompt_tokens and cancel is not None:

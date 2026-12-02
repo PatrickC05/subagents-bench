@@ -797,12 +797,13 @@ its tool calls starting and ending and each message or report reaching it, as
 lines where its next call's reasoning starts (`[13:20 elapsed] bash ended`),
 with no stops. `configs/sweeps/swe_interactive_cot_events.yaml` runs it at L2
 only, as the interval clock's L2 conditions, with final_levels' `*_questions`
-as the same-batch control (12 jobs, 60 sessions), after
+as the same-batch control and `*_cot_event_labels` (the same lines without
+their times) as the control for the text itself (15 jobs, 75 sessions), after
 `swe_interactive_cot_events_smoke.yaml`:
 
 ```bash
 mkdir -p jobs/swe_interactive_cot_events/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_events/hints/
-scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_events.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml --jobs-at-once 12
+scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_events.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml --jobs-at-once 15
 ```
 
 ### Models: the same sweeps on Prime Inference

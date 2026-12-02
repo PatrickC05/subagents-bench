@@ -972,7 +972,8 @@ EVENTS = ((T0 + 5, "bash started"), (T0 + 9, "bash ended"))
 
 
 def event_clock(kind: str = "session", events=EVENTS) -> CotClock:
-    return CotClock(stamp=lambda t: cot_stamp(kind, t, T0), every_sec=math.inf, now=lambda: T0, events=events)
+    return CotClock(stamp=lambda t: cot_stamp(kind, t, T0), every_sec=math.inf, now=lambda: T0, events=events,
+                    bare=kind == "labels")
 
 
 def test_event_lines_are_written_where_the_reasoning_starts(monkeypatch):
@@ -1015,6 +1016,32 @@ def test_event_blank_writes_nothing_and_records_the_events(monkeypatch):
                                                    clock=event_clock("blank", events=None))
     assert server.bodies[0]["prompt"] == plain.bodies[0]["prompt"]  # byte for byte the prompt without events
     assert b.n_event_lines == 0 and len(b.cot_events) == 2 and b.reasoning == LINES.rstrip("\n")
+
+
+def test_labels_writes_the_lines_without_their_times(monkeypatch):
+    """labels: the same lines and blank line as the session clock, each its label alone."""
+    server = FakePrime("Step 1.\n[0:20 elapsed]\nStep 2.\n</think>ok")
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [],
+                                                        clock=event_clock("labels"))
+    assert server.bodies[0]["prompt"].endswith("<｜Assistant｜><think>bash started\nbash ended\n\n")
+    assert r.reasoning.startswith("bash started\nbash ended\n\nStep 1.")
+    assert r.n_event_lines == 2 and len(r.cot_events) == 2 and r.n_segments == 1
+    assert r.n_model_stamps == 1  # its lines carry no stamp, so they take none of the model's off
+    assert r.reasoning_tokens == len(ds_tokenize("Step 1.\n[0:20 elapsed]\nStep 2.\n"))
+
+
+@pytest.mark.parametrize("kind, own, n", [
+    ("session", "[0:09 elapsed] bash started\n[0:09 elapsed] bash ended\n\nReal.\n", 2),
+    ("labels", "bash started\nbash ended\nmessage #3 received\nReal.\n", 3),
+    ("session", "The bash call ended with an error.\nmessage received from the user\n", 0),
+    ("blank", "[0:09 elapsed] bash ended\nwait started\n", 2),
+])
+def test_n_model_event_lines_counts_the_models_own(monkeypatch, kind, own, n):
+    """Lines of the model's own reasoning that read as event lines, with a time or without one; the harness's lines
+    never count."""
+    server = FakePrime(own + "</think>ok")
+    r = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [], clock=event_clock(kind))
+    assert r.n_model_event_lines == n
 
 
 def test_a_turn_with_only_event_lines(monkeypatch):
@@ -1085,6 +1112,23 @@ def test_event_clock_config(tmp_path):
         InteractiveOrchestrator(vllm, None, None, str(tmp_path), [], FakeFactory({}))
 
 
+def test_labels_config():
+    with pytest.raises(ConfigError, match="labels"):
+        make_config(**merge(FAST, {"interactive": {"cot_clock": "labels"}}))
+    c = make_config(**merge(FAST, {"interactive": {"cot_clock": "labels", "cot_clock_mode": "events"}}))
+    assert c.interactive.cot_clock == "labels"
+
+
+def test_the_labels_note():
+    """labels's paragraph is the session clock's without anything about time."""
+    s = cot_events_note("labels", T0, 1800)
+    assert s.startswith("\n## Events\n") and "wait started\nwait ended\nmessage #4 received\n" in s
+    assert not STAMP_LIKE.search(s) and not any(w in s for w in ("time", "elapsed", "UTC", "when", "long", "Clock"))
+    assert s.endswith("so you can see what happened. Never write such lines yourself: an event you write did not "
+                      "happen.\n")
+    assert "timer going off" in cot_events_note("labels", T0, 1800, True) and "timer going off" not in s
+
+
 def test_the_event_note():
     s = cot_events_note("session", 0, 1800)
     assert s.endswith("[3:10 elapsed] wait started\n[3:12 elapsed] wait ended\n[3:12 elapsed] message #4 received\n"
@@ -1137,6 +1181,23 @@ def test_an_event_clocked_blank_session_writes_nothing(tmp_path, monkeypatch):
     assert "## Clock" not in system
     turn = next(t for t in r["transcript"] if t["msg_role"] == "assistant")
     assert turn["reasoning"] == "Bug #1 is in m0."
+
+
+def test_a_labels_session_on_a_fake_prime(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRIME_API_KEY", "k")
+    server = SessionPrime(["Bug #1 is in m0.\n</think>" + DS_REPLY, "</think>Done for now."])
+    prime = {"provider": "prime", "model": "deepseek/deepseek-v4.1-flash-1017", "chat_format": "deepseek-v4.1",
+             "reasoning_effort": "high"}
+    _, r = vllm_session(tmp_path, server, orchestrator=prime, cot_clock="labels", cot_clock_mode="events")
+    calls = [c for c in r["calls"] if c["role"] == "orchestrator"]
+    assert calls[0]["n_event_lines"] == 1 and calls[0]["n_model_event_lines"] == 0
+    assert [e["event"] for e in calls[1]["cot_events"]][:2] == ["reply started", "reply ended"]
+    assert r["episode"]["n_cot_event_lines"] == sum(c["n_event_lines"] for c in calls) > 1
+    turns = [t for t in r["transcript"] if t["msg_role"] == "assistant"]
+    assert turns[0]["reasoning"] == "message #1 received\n\nBug #1 is in m0."
+    assert "<think>message #1 received\n\nBug #1 is in m0.</think>" in server.rendered
+    system = next(t for t in r["transcript"] if t["msg_role"] == "system")["content"]
+    assert system.endswith(cot_events_note("labels", 0, 4.0)) and "## Clock" not in system
 
 
 def test_interval_records_have_no_event_fields(monkeypatch):

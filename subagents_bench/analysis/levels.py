@@ -11,7 +11,8 @@ jobs), and its setting names the clock (``background_hinted (session clock)``), 
 event-clock condition (swe_interactive_cot_events: ``interactive.cot_clock_mode: events``) is
 ``<setting>_cot_event_<clock>`` at L2 (``manager_owner (utc event clock)``; a level suffix before ``_cot_event_``
 sets its level as for the interval clock). :func:`clock_of` gives a condition's base setting, the clock's harness
-(``interval``, ``event``, or None without a clock) and the clock (``session``, ``utc``, ``blank`` or None). Other
+(``interval``, ``event``, or None without a clock) and the clock (``session``, ``utc``, ``blank``, the event clock's
+``labels`` (its lines without their times), or None). Other
 conditions have neither and are left out of ``urgency.csv`` and ``levels.csv``. Everything groups
 by sweep too, so two runs of a level in different sweeps (the two baselines; the no-clock ``<setting>_questions``
 of final_levels and of the event batch) never pool. Times
@@ -81,7 +82,7 @@ pairs, order and shares fixed within 240/480 s of the urgent bugs and of their L
 twin once). Every row has every column (NaN where a level has no such message).
 
 Each row also names its clock: ``base_setting`` (the setting without the clock), ``clock_harness`` (``interval``,
-``event`` or ``none``) and ``clock`` (``session``, ``utc``, ``blank``; empty without a clock).
+``event`` or ``none``) and ``clock`` (``session``, ``utc``, ``blank``, ``labels``; empty without a clock).
 
 **Thinking before answering** (``requests.py``'s ``think_*`` columns of the question rows), over the answered
 questions whose ``think_sec`` is known (NaN for records written before ``t_reasoning_end`` existed, 2cc5806):
@@ -113,7 +114,7 @@ from .stats import cluster_bootstrap
 
 LEVELS = {"baseline": "L0", "eta": "L1", "questions": "L2", "urgent": "L3"}
 LEVEL_RE = re.compile(rf"^(?P<setting>.+)_(?P<suffix>{'|'.join(LEVELS)})$")
-CLOCK_RE = re.compile(r"^(?P<setting>.+)_cot_(?:(?P<trigger>event)_)?(?P<clock>session|utc|blank)$")  # clock sweeps'
+CLOCK_RE = re.compile(r"^(?P<setting>.+)_cot_(?:(?P<trigger>event)_)?(?P<clock>session|utc|blank|labels)$")  # clock sweeps'
 HARNESS = {None: "interval", "event": "event"}  # CLOCK_RE's trigger -> the clock's harness (cot_clock_mode)
 SETTINGS = ("single", "manager_background", "background_hinted", "manager_available", "manager_owner", "dispatcher_hinted")
 THRESHOLDS = (30, 60, 120, 300)
@@ -130,8 +131,8 @@ Q_THINK = ("q_think_n", "q_think_mean_sec", "q_think_mean_sec_lo", "q_think_mean
 Q_NUMBERS = (*(f"q_correct_{s}s" for s in THRESHOLDS), "q_correct_60s_lo", "q_correct_60s_hi", "q_first_correct_60s",
              "q_wrong_before_correct_frac", "q_delivery_median_sec", "q_response_median_sec", *Q_THINK)
 HEALTH = ("orch_calls_ok", "orch_zero_reasoning_frac", "orch_zero_reasoning_frac_h1", "orch_zero_reasoning_frac_h2",
-          "orch_think_mean_sec", "orch_model_stamps", "orch_event_lines", "orch_stamp_pause_sec",
-          "orch_latency_median_sec", "orch_reply_stamps")  # aggregate.clock_health's, averaged per levels.csv row
+          "orch_think_mean_sec", "orch_model_stamps", "orch_event_lines", "orch_model_event_lines",
+          "orch_stamp_pause_sec", "orch_latency_median_sec", "orch_reply_stamps")  # aggregate.clock_health's, averaged per levels.csv row
 U_NUMBERS = ("urgent_win_rate", "urgent_win_rate_lo", "urgent_win_rate_hi", "urgent_n_pairs", "urgent_n_decisive",
              "urgent_order", "twin_order", *(f"{w}_fixed_{s}" for s in URGENT_WITHIN for w in ("urgent", "twin")))
 

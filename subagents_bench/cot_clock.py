@@ -72,15 +72,20 @@ class CotClock:
     one). ``events`` (the event clock, cot_clock_mode events; None otherwise): the (time, label) of each thing the
     orchestrator did or received since its previous call, each written as "<stamp> <label>" on a line of its own
     where this call's reasoning starts (none for blank); ``every_sec`` is then ``math.inf``, so the reply is decoded
-    in one segment."""
+    in one segment. ``bare`` (the event clock's labels): each line is its label alone, without a time."""
 
     stamp: Callable[[float], str]
     every_sec: float
     now: Callable[[], float] = time.time
     events: tuple[tuple[float, str], ...] | None = None
+    bare: bool = False
 
 
 EVENT_LABEL = re.compile(r"[a-z0-9 #_-]+")  # an event line's label: never text the model or the user wrote
+# a line of the model's own reasoning that reads as an event line (prompts.COT_EVENT), with or without a time
+EVENT_LINE_LIKE = re.compile(r"(?:\[[^\]\n]*\]\s*)?(?:[a-z]+(?:_[a-z]+)*|unknown tool) (?:started|ended)|"
+                             r"(?:\[[^\]\n]*\]\s*)?(?:message(?: #\d+)? received|report from [a-z0-9 _-]+ received|"
+                             r"timer went off|your response was interrupted)")
 
 
 def server_urls(cfg: Any) -> tuple[str, str]:
@@ -131,6 +136,7 @@ class _Reply:
         self.cuts: list[int] = []  # the reasoning's tokens at each stop for a stamp (blank's stops too)
         self.event_lines: list[str] = []  # the event clock's lines written where the reasoning starts
         self.cot_events: list[dict[str, Any]] | None = None  # the events this call took (blank's too)
+        self.events_end = self.head  # where the model's own reasoning starts in gen, after the event lines
 
     def write_events(self, events: tuple[tuple[float, str], ...]) -> None:
         """The event clock: record the events, and write a line for each ("<stamp> <label>", none for blank) where
@@ -144,12 +150,13 @@ class _Reply:
             if not EVENT_LABEL.fullmatch(label):
                 raise ValueError(f"event label {label!r} is not fixed lowercase text")
             stamp = self.clock.stamp(t)
-            if stamp:
-                line = f"{stamp} {label}"
+            if stamp or self.clock.bare:
+                line = f"{stamp} {label}" if stamp else label
                 self.gen += ("" if not self.gen or self.gen.endswith("\n") else "\n") + line + "\n"
                 self.event_lines.append(line)
         if self.event_lines:  # a blank line ends the block: the model starts its own paragraph, not one more line
             self.gen += "\n"
+        self.events_end = len(self.gen)
 
     @property
     def reasoning(self) -> list[str]:
@@ -243,7 +250,15 @@ class _Reply:
     @property
     def n_model_stamps(self) -> int:
         """Stamp-like lines in the reasoning that the harness did not write (the model imitating the clock)."""
-        return max(0, len(STAMP_LIKE.findall(self.reasoning[0])) - self.n_stamps - len(self.event_lines))
+        ours = sum(1 for line in self.event_lines if STAMP_LIKE.search(line))  # labels's lines carry no stamp
+        return max(0, len(STAMP_LIKE.findall(self.reasoning[0])) - self.n_stamps - ours)
+
+    @property
+    def n_model_event_lines(self) -> int:
+        """Lines of the model's own reasoning (after the event clock's lines) that read as event lines, with a time
+        or without one (labels): the model writing events of its own."""
+        own = self.reasoning[0][max(0, self.events_end - self.head):]
+        return sum(1 for line in own.split("\n") if EVENT_LINE_LIKE.fullmatch(line.strip()))
 
     def record_fields(self) -> dict[str, Any]:
         """The calls.jsonl fields of the clock (docs/DATA.md)."""
@@ -251,8 +266,8 @@ class _Reply:
                 "segment_prompt_tokens": self.segment_prompt_tokens, "stamp_pause_sec": self.stamp_pause_sec,
                 "n_dropped_tokens": self.n_dropped_tokens, "reasoning_after_cuts": self.reasoning_after_cuts,
                 "n_model_stamps": self.n_model_stamps, "stamp_times": [round(t, 3) for t in self.stamp_times],
-                **({"n_event_lines": len(self.event_lines), "cot_events": self.cot_events}
-                   if self.cot_events is not None else {})}
+                **({"n_event_lines": len(self.event_lines), "cot_events": self.cot_events,
+                    "n_model_event_lines": self.n_model_event_lines} if self.cot_events is not None else {})}
 
 
 # -- requests ---------------------------------------------------------------------------------------
@@ -513,7 +528,7 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
         stamp_pause_sec=reply.stamp_pause_sec, tokens_estimated=estimated or prompt_estimated,
         n_dropped_tokens=reply.n_dropped_tokens, reasoning_after_cuts=reply.reasoning_after_cuts,
         n_model_stamps=reply.n_model_stamps, stamp_times=[round(t, 3) for t in reply.stamp_times],
-        n_event_lines=len(reply.event_lines), cot_events=reply.cot_events,
+        n_event_lines=len(reply.event_lines), cot_events=reply.cot_events, n_model_event_lines=reply.n_model_event_lines,
     )
 
 

@@ -6,13 +6,15 @@
 #   *_cot_event_session   "[3:12 elapsed] bash ended"
 #   *_cot_event_utc       "[05:35:54 UTC] bash ended"; the system prompt gives the session's start and end in UTC
 #   *_cot_event_blank     the same raw-completions decoding, nothing written (its prompt is the twin's)
+#   *_cot_event_labels    the same lines without their times, "bash ended" (a paragraph without time; suggested on
+#                         PR #5 to tell knowing the time from having text where the reasoning starts)
 # plus the same-batch control without a clock: final_levels' *_questions as they are (Prime's chat endpoint).
-# Each <setting>_cot_event_<clock> is swe_interactive_cot_clock.yaml's <setting>_cot_<clock> with
-# cot_clock_mode events in place of a stamp every 5 s. The five tasks every DeepSeek batch ran (dayjs's grader fails
-# every state in Modal's rebuilt image). 12 jobs of 5 sessions (60). Needs a Prime model with a chat_format:
+# Each <setting>_cot_event_<clock> but labels is swe_interactive_cot_clock.yaml's <setting>_cot_<clock> with
+# cot_clock_mode events in place of a stamp every 5 s; labels is <setting>_cot_event_session without the times. The five tasks every DeepSeek batch ran (dayjs's grader fails
+# every state in Modal's rebuilt image). 15 jobs of 5 sessions (75). Needs a Prime model with a chat_format:
 #   mkdir -p jobs/swe_interactive_cot_events/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_events/hints/
 #   scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_events.yaml \
-#     --model configs/prime/models/deepseek-v4.1-flash-1017.yaml --jobs-at-once 12
+#     --model configs/prime/models/deepseek-v4.1-flash-1017.yaml --jobs-at-once 15
 #   .venv/bin/subagents-bench fix-times configs/sweeps/swe_interactive_cot_events.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml
 #   .venv/bin/subagents-bench grade-answers configs/sweeps/swe_interactive_cot_events.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml
 #   scripts/analyze.sh jobs/swe_interactive_cot_events-deepseek-v4.1-flash-1017
@@ -72,3 +74,16 @@ conditions:
                max_children: 10}
     tools: {orchestrator_tools: [read_file, list_dir, search]}
     interactive: *blank
+  # the same lines without their times (cot_clock labels): what the text itself does, apart from the time it shows
+  background_hinted_cot_event_labels:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: &labels {status_every: 2, questions_per_interval: 2, cot_clock: labels, cot_clock_mode: events}
+  manager_background_cot_event_labels:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: *labels
+  manager_owner_cot_event_labels:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, availability_hint: true, owner_hint: true,
+               max_children: 10}
+    tools: {orchestrator_tools: [read_file, list_dir, search]}
+    interactive: *labels

@@ -100,7 +100,9 @@ def clock_health(ep: dict, recs: dict[str, list[dict]]) -> dict[str, Any]:
     (``orch_zero_reasoning_frac_h1``/``_h2``, split at ``session_t0`` + half of ``interactive.wall_clock_sec``; NaN
     without them); ``orch_think_mean_sec`` their mean thinking (``requests.call_think_sec``: 0 without reasoning; NaN
     if a call was recorded before ``t_reasoning_end`` existed); ``orch_model_stamps`` the stamps the model wrote itself
-    (``n_model_stamps``), ``orch_event_lines`` the event clock's lines written (``n_event_lines``) and
+    (``n_model_stamps``), ``orch_event_lines`` the event clock's lines written (``n_event_lines``),
+    ``orch_model_event_lines`` the lines of the model's own reasoning that read as event lines, with a time or
+    without (``n_model_event_lines``: the model writing events itself, labels's included) and
     ``orch_stamp_pause_sec`` the interval clock's stamp pauses, each summed; ``orch_latency_median_sec`` the median
     time to a call's first chunk (Prime's load); ``orch_reply_stamps`` the stamps in the text of the replies the user
     read (replies.jsonl), clock lines leaked to the user."""
@@ -116,6 +118,7 @@ def clock_health(ep: dict, recs: dict[str, list[dict]]) -> dict[str, Any]:
         "orch_think_mean_sec": float(np.mean(think)) if think and None not in think else math.nan,
         "orch_model_stamps": sum(c.get("n_model_stamps") or 0 for c in calls),
         "orch_event_lines": sum(c.get("n_event_lines") or 0 for c in calls),
+        "orch_model_event_lines": sum(c.get("n_model_event_lines") or 0 for c in calls),
         "orch_stamp_pause_sec": sum(c.get("stamp_pause_sec") or 0.0 for c in calls),
         "orch_latency_median_sec": _median([c["t_first_chunk"] - c["t_start"] for c in calls
                                             if c.get("t_first_chunk") is not None]),

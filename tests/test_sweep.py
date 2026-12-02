@@ -1275,14 +1275,16 @@ def test_preflight_pings_the_event_clock(fake, tmp_path, capsys):
 def test_event_clock_sweep_matches_the_interval_l2():
     """swe_interactive_cot_events: final_levels' three L2 conditions as they are (the same-batch control) and each
     setting with each event clock, which differs from the interval clock's L2 condition only in when the clock
-    writes; interrupts and timers off; every condition gets the same messages at the same times."""
+    writes, and labels, which is the event session clock without its times; interrupts and timers off; every
+    condition gets the same messages at the same times."""
     m = REPO / "configs/prime/models/deepseek-v4.1-flash-1017.yaml"
     ev = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_events.yaml", model=m)
     iv = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml", model=m)
     fl = sweep.load_spec(REPO / "configs/sweeps/final_levels.yaml", model=m)
     settings = ("background_hinted", "manager_background", "manager_owner")
     assert sorted(ev.configs) == sorted([f"{s}_questions" for s in settings] +
-                                        [f"{s}_cot_event_{c}" for s in settings for c in ("session", "utc", "blank")])
+                                        [f"{s}_cot_event_{c}" for s in settings
+                                         for c in ("session", "utc", "blank", "labels")])
     assert ev.tasks == ["swe-sweep__click", "swe-sweep__echo", "swe-sweep__dateutil", "swe-sweep__gin",
                         "swe-sweep__luxon"] and ev.rounds == 1
     assert ev.jobs_dir.name == "swe_interactive_cot_events-deepseek-v4.1-flash-1017"
@@ -1294,6 +1296,11 @@ def test_event_clock_sweep_matches_the_interval_l2():
             assert mine == fl.configs[name].to_dict()
             continue
         assert (i.cot_clock, i.cot_clock_mode) == (name.rsplit("_", 1)[1], "events")
+        if i.cot_clock == "labels":  # the event session clock but for the clock
+            twin = ev.configs[name.replace("_labels", "_session")].to_dict()
+            twin["interactive"]["cot_clock"], twin["name"] = "labels", name
+            assert mine == twin
+            continue
         twin = iv.configs[name.replace("_cot_event_", "_cot_")].to_dict()
         for d in (mine, twin):
             del d["interactive"]["cot_clock_mode"], d["interactive"]["cot_clock_every_sec"], d["name"]
@@ -1304,4 +1311,4 @@ def test_event_clock_sweep_matches_the_interval_l2():
     assert smoke.tasks == ["swe-sweep__click", "swe-sweep__echo"]
     assert all(smoke.configs[k].to_dict() == {**ev.configs[k].to_dict(), "name": k} for k in smoke.configs)
     own = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_events.yaml")  # its own models: chat only
-    assert len([p for p in sweep.check_interactive(own) if "cot_clock_mode events" in p]) == 9
+    assert len([p for p in sweep.check_interactive(own) if "cot_clock_mode events" in p]) == 12

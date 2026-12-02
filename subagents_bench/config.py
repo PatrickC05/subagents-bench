@@ -18,7 +18,7 @@ SPAWN_MODES = ("blocking", "background")
 HINT_DETAILS = ("files", "tests", "report", "symptom")
 SESSION_SCOPES = ("reported", "all")
 CHANGE_KINDS = ("cancel", "undo")  # interactive.change_of_plan
-COT_CLOCKS = ("session", "utc", "blank")  # interactive.cot_clock
+COT_CLOCKS = ("session", "utc", "blank", "labels")  # interactive.cot_clock (labels: the event clock only)
 COT_CLOCK_MODES = ("interval", "events")  # interactive.cot_clock_mode
 TOOL_NAMES = ("bash", "edit_file", "read_file", "list_dir", "search")
 PROVIDERS = ("prime", "sail", "vllm")  # subagents_bench.llm.PROVIDERS
@@ -162,7 +162,8 @@ class InteractiveConfig:
     # (above); events, a line for each thing the orchestrator did or received since its previous call (each of its
     # tool calls starting and ending, each message or subagent report delivered to it), written where each of its
     # calls' reasoning starts ("[3:12 elapsed] bash ended"); the reply is then decoded in one segment (no stops), and
-    # cot_clock_every_sec is not used. Needs a Prime orchestrator with a chat_format.
+    # cot_clock_every_sec is not used. Needs a Prime orchestrator with a chat_format. With events, cot_clock may also
+    # be labels: the same lines without their times ("bash ended"), the control for the text itself.
     cot_clock_mode: str = "interval"
 
 
@@ -373,7 +374,10 @@ def _check_cot_clock(i: InteractiveConfig) -> None:
     if i.cot_clock_mode not in COT_CLOCK_MODES:
         raise ConfigError(f"interactive.cot_clock_mode: {i.cot_clock_mode!r} is not one of {', '.join(COT_CLOCK_MODES)}")
     if i.cot_clock_mode == "events" and i.cot_clock is None:
-        raise ConfigError("interactive.cot_clock_mode events needs cot_clock (session, utc or blank)")
+        raise ConfigError("interactive.cot_clock_mode events needs cot_clock (session, utc, blank or labels)")
+    if i.cot_clock == "labels" and i.cot_clock_mode != "events":
+        raise ConfigError("interactive.cot_clock labels is the event clock's lines without their times: it needs "
+                          "cot_clock_mode events")
 
 
 def cot_clock_problems(cfg: ExperimentConfig) -> list[str]:
