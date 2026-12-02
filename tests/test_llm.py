@@ -207,6 +207,25 @@ def test_reply_usage_and_timings():
     assert r.t_start <= r.t_first_chunk <= r.t_end and (r.n_attempts, r.backoff_sec, r.stream_repairs) == (1, 0.0, 0)
 
 
+def test_reasoning_end_time():
+    """t_reasoning_end: the first chunk carrying the reply's text or a tool call after reasoning streamed; t_end if the
+    reply ended inside its reasoning; None without reasoning."""
+    events = [chunk({"role": "assistant"}), chunk({"reasoning_content": "hmm "}), chunk({"reasoning_content": "ok"}),
+              chunk({"content": "Done."}), chunk({}, "stop")]
+    pieces = [b"data: " + json.dumps(e).encode() + b"\n\n" for e in events] + [b"data: [DONE]\n\n"]
+    stream = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Pieces(pieces, 0.05))
+    r = client(Server(stream)).complete("s", USER, [BASH])
+    assert r.t_first_chunk < r.t_reasoning_end <= r.t_end
+    assert r.t_reasoning_end - r.t_first_chunk >= 0.05  # the text came two chunks after the first reasoning
+    r = client(Server(sse(chunk({"reasoning_content": "hmm"}), chunk(call(0, args='{"command": "ls"}', call_id="c1")),
+                          chunk({}, "tool_calls")))).complete("s", USER, [BASH])
+    assert r.t_first_chunk <= r.t_reasoning_end <= r.t_end  # a tool call ends the reasoning too
+    r = client(Server(sse(chunk({"content": "Hi."}), chunk({}, "stop")))).complete("s", USER, [BASH])
+    assert r.t_reasoning_end is None
+    r = client(Server(sse(chunk({"reasoning_content": "hmm"}), chunk({}, "length")))).complete("s", USER, [BASH])
+    assert r.t_reasoning_end == r.t_end
+
+
 def test_retryable_failures_then_success():
     sleeps: list[float] = []
     server = Server(

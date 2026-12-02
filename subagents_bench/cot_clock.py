@@ -94,6 +94,7 @@ class _Reply:
         self.head = len(self.gen)  # characters of gen before the reasoning
         # where THINK_CLOSE starts in gen, and where the text after it starts (0, 0: no reasoning at all)
         self.close_at: int | None = 0 if tail.endswith(THINK_CLOSE) else None
+        self.t_reasoning_end: float | None = None  # when the token ending the reasoning streamed (_segment)
         self.text_from = 0
         self.t_stamp = 0.0  # when the model went on after the last stamp (the next is due every_sec later)
         self.resumed = False
@@ -456,6 +457,7 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
     prompt_tokens, prompt_estimated = server.prompt_tokens(reply, state)
     if isinstance(server, _Raw):  # the conversation's tokens are only known now
         reply.segment_prompt_tokens = reply.n_segments * prompt_tokens + sum(reply.conts)
+    t_end = time.time()
     if reply.ids_missing:  # a server without token ids: one token a chunk where no usage came
         completion, reasoning_tokens, estimated = state["completion"], reply.n_reasoning_chunks, True
     else:
@@ -463,7 +465,8 @@ def complete(client: Any, system: str, messages: list[Message], tools: list[Tool
     return LLMResponse(
         text=text, tool_calls=calls, finish_reason="tool_calls" if calls else state["finish"], reasoning=reasoning,
         prompt_tokens=prompt_tokens, cached_tokens=min(state["cached"], prompt_tokens), completion_tokens=completion,
-        reasoning_tokens=reasoning_tokens, t_start=t_start, t_first_chunk=state["t_first"], t_end=time.time(),
+        reasoning_tokens=reasoning_tokens, t_start=t_start, t_first_chunk=state["t_first"],
+        t_reasoning_end=(reply.t_reasoning_end or t_end) if reasoning_tokens else None, t_end=t_end,  # as the chat path
         n_attempts=retries.n_attempts, backoff_sec=retries.backoff, n_chunks=reply.n_chunks,
         n_segments=reply.n_segments, n_stamps=reply.n_stamps, segment_prompt_tokens=reply.segment_prompt_tokens,
         stamp_pause_sec=reply.stamp_pause_sec, tokens_estimated=estimated or prompt_estimated,
@@ -525,7 +528,10 @@ def _segment(client: Any, server: _Vllm | _Raw, body: dict[str, Any], headers: d
                         pieces = server.pieces(choice)
                         for k, (text, units, stop) in enumerate(pieces):
                             if text:
+                                was_open = reply.close_at is None
                                 reply.feed(text, reply.clock.now())
+                                if was_open and reply.close_at is not None:  # the reasoning ended in this chunk
+                                    reply.t_reasoning_end = now
                                 chunks += 1
                                 carried = True
                             if units is not None:

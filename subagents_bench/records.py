@@ -235,7 +235,8 @@ class EpisodeRecorder:
                 self.fail(e)
             raise
         self.write("calls", {
-            **base, "t_start": r.t_start, "t_first_chunk": r.t_first_chunk, "t_end": r.t_end,
+            **base, "t_start": r.t_start, "t_first_chunk": r.t_first_chunk, "t_reasoning_end": r.t_reasoning_end,
+            "t_end": r.t_end,
             "prompt_tokens": r.prompt_tokens, "cached_tokens": r.cached_tokens, "completion_tokens": r.completion_tokens,
             "reasoning_tokens": r.reasoning_tokens, "finish_reason": r.finish_reason, "n_tool_calls": len(r.tool_calls),
             "n_attempts": r.n_attempts, "backoff_sec": r.backoff_sec, "stream_repairs": r.stream_repairs,

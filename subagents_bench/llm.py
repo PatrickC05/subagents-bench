@@ -81,6 +81,10 @@ class LLMResponse:
     reasoning_tokens: int | None = None
     t_start: float = 0.0
     t_first_chunk: float | None = None  # first chunk carrying content, reasoning or a tool call
+    # when the reasoning ended: the first chunk carrying the reply's text or a tool call after reasoning streamed
+    # (the clock in the reasoning: the end of reasoning tag); t_end if the reply ended inside its reasoning, None
+    # without reasoning
+    t_reasoning_end: float | None = None
     t_end: float = 0.0
     n_attempts: int = 1
     backoff_sec: float = 0.0
@@ -271,12 +275,14 @@ class _Accumulator:
         self.stream_repairs = 0
         self.n_chunks = 0  # chunks carrying content, reasoning or a tool call
         self.n_reasoning_chunks = 0
+        self.answering = False  # the last chunk carried text or a tool call
+        self.t_reasoning_end: float | None = None  # set by the stream loop (ChatClient._attempt)
 
     def feed(self, chunk: dict[str, Any]) -> bool:
         """Merge one SSE chunk; True if it carried content, reasoning or tool-call deltas."""
         if isinstance(chunk.get("usage"), dict):
             self.usage = chunk["usage"]
-        carried = thinking = False
+        carried = thinking = answering = False
         for choice in chunk.get("choices") or []:
             if choice.get("index", 0) != 0:
                 continue
@@ -290,15 +296,16 @@ class _Accumulator:
                 carried = thinking = True
             if delta.get("content"):
                 self.text.append(delta["content"])
-                carried = True
+                carried = answering = True
             for pos, tc in enumerate(delta.get("tool_calls") or []):
                 self._tool_delta(tc, pos)
-                carried = True
+                carried = answering = True
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
         if carried:
             self.n_chunks += 1
             self.n_reasoning_chunks += thinking
+        self.answering = answering
         return carried
 
     def _details(self, items: list[Any]) -> None:
@@ -470,6 +477,8 @@ class ChatClient:
                         carried = acc.feed(chunk)
                     if carried:
                         t_first, last = t_first or now, now
+                        if acc.answering and acc.n_reasoning_chunks and acc.t_reasoning_end is None:
+                            acc.t_reasoning_end = now
                         if cancel is not None:
                             cancel.t_first = cancel.t_first or now
                     elif now - last > self.cfg.request_timeout_sec:
@@ -548,6 +557,7 @@ class ChatClient:
                 raise
         usage = acc.usage
         calls = acc.tool_calls()
+        t_end = time.time()
         return LLMResponse(
             text="".join(acc.text),
             tool_calls=calls,
@@ -560,7 +570,8 @@ class ChatClient:
             reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
             t_start=t_start,
             t_first_chunk=t_first,
-            t_end=time.time(),
+            t_reasoning_end=acc.t_reasoning_end or (t_end if acc.n_reasoning_chunks else None),
+            t_end=t_end,
             n_attempts=attempts,
             backoff_sec=backoff,
             stream_repairs=acc.stream_repairs,

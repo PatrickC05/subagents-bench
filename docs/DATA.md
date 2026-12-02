@@ -77,6 +77,7 @@ still unwinding after harbor's cancel) are dropped.
 | `model` | model name sent to the provider (Prime Inference or Sail; the resolved config's `provider`) |
 | `t_start` | before the first attempt |
 | `t_first_chunk` | first stream chunk carrying content, reasoning or a tool call, in the successful attempt; null for a failed call (an interrupted call: in the aborted attempt, if any came) |
+| `t_reasoning_end` | when the reply's reasoning ended, in the successful attempt: the first stream chunk carrying its text or a tool call after reasoning streamed (with the clock in the reasoning, the chunk with the end of reasoning tag); `t_end` if the reply ended inside its reasoning; null without reasoning, for a failed or interrupted call, and in records written before it existed. `t_reasoning_end` minus `t_first_chunk` is the time the model spent thinking (with the clock, `stamp_pause_sec` of it in pauses) |
 | `t_end` | reply complete, or the call failed |
 | `prompt_tokens` | prompt tokens, cached ones included (0 for a failed call) |
 | `cached_tokens` | prompt tokens served from the provider's prefix cache |

@@ -673,6 +673,8 @@ def test_the_reasoning_after_each_stop_and_stamps_the_model_writes_itself(monkey
     # each stamp shows the time the harness wrote it, in order
     assert [cot_stamp("session", t, T0) for t in r.stamp_times] == [f"[{x}]" for x in STAMP_RE.findall(r.reasoning)]
     assert r.stamp_times == sorted(r.stamp_times) and len(r.stamp_times) == r.n_stamps
+    # the reasoning ended when </think> streamed, timed like t_first_chunk (the stream's clock, not the stamps')
+    assert r.t_first_chunk <= r.t_reasoning_end <= r.t_end
     server = FakePrime(out)
     b = make_prime_client(server, monkeypatch).complete("SYS", [Message("user", "hi")], [],
                                                         clock=session_clock(server, "blank"))
