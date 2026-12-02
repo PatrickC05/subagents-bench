@@ -7,9 +7,14 @@ bug); the setting is the rest (``single``, ``manager_background``, ``background_
 ``manager_available``, ``manager_owner``). A clock-in-the-reasoning condition
 (swe_interactive_cot_clock: a final_levels condition with ``interactive.cot_clock``) is
 ``<setting>_<suffix>_cot_<clock>`` at the suffix's level, or ``<setting>_cot_<clock>`` at L2 (the sweep's first
-jobs), and its setting names the clock (``background_hinted (session clock)``), so each clock has its own row. Other
+jobs), and its setting names the clock (``background_hinted (session clock)``), so each clock has its own row. An
+event-clock condition (swe_interactive_cot_events: ``interactive.cot_clock_mode: events``) is
+``<setting>_cot_event_<clock>`` at L2 (``manager_owner (utc event clock)``; a level suffix before ``_cot_event_``
+sets its level as for the interval clock). :func:`clock_of` gives a condition's base setting, the clock's harness
+(``interval``, ``event``, or None without a clock) and the clock (``session``, ``utc``, ``blank`` or None). Other
 conditions have neither and are left out of ``urgency.csv`` and ``levels.csv``. Everything groups
-by sweep too, so two runs of a level in different sweeps (the two baselines) never pool. Times
+by sweep too, so two runs of a level in different sweeps (the two baselines; the no-clock ``<setting>_questions``
+of final_levels and of the event batch) never pool. Times
 are seconds after the message was sent unless named ``*_session_sec``.
 
 **Questions** (columns added to the question rows of ``messages.csv``, from ``answers.json``
@@ -74,6 +79,20 @@ pairs answered within 120 s and answered right, the other question thresholds, t
 correct within 60 s, wrong before correct, the delivery and response medians, and at L3 the
 pairs, order and shares fixed within 240/480 s of the urgent bugs and of their L2 twins (each
 twin once). Every row has every column (NaN where a level has no such message).
+
+Each row also names its clock: ``base_setting`` (the setting without the clock), ``clock_harness`` (``interval``,
+``event`` or ``none``) and ``clock`` (``session``, ``utc``, ``blank``; empty without a clock).
+
+**Thinking before answering** (``requests.py``'s ``think_*`` columns of the question rows), over the answered
+questions whose ``think_sec`` is known (NaN for records written before ``t_reasoning_end`` existed, 2cc5806):
+``q_think_n`` those questions; ``q_think_mean_sec`` the mean ``think_sec`` per question (a ratio of sums over
+sessions) with ``_lo``/``_hi`` from the same bootstrap as ``q_correct_60s`` (sessions within tasks);
+``q_think_median_sec``; ``q_think_net_mean_sec`` and ``q_think_net_median_sec``, the same less the interval clock's
+stamp pauses (``think_net_sec``); ``q_answer_think_median_sec``, the median thinking of the call that sent the
+answer (``answer_think_sec``); ``q_think_zero_frac``, the share with no thinking at all (``think_sec`` 0).
+
+**Clock health** (``HEALTH``: ``aggregate.clock_health``'s columns of ``episodes.csv``): each is the mean over the
+row's sessions of the session's value, under the same name.
 """
 
 from __future__ import annotations
@@ -94,7 +113,8 @@ from .stats import cluster_bootstrap
 
 LEVELS = {"baseline": "L0", "eta": "L1", "questions": "L2", "urgent": "L3"}
 LEVEL_RE = re.compile(rf"^(?P<setting>.+)_(?P<suffix>{'|'.join(LEVELS)})$")
-CLOCK_RE = re.compile(r"^(?P<setting>.+)_cot_(?P<clock>session|utc|blank)$")  # the clock sweep's conditions
+CLOCK_RE = re.compile(r"^(?P<setting>.+)_cot_(?:(?P<trigger>event)_)?(?P<clock>session|utc|blank)$")  # clock sweeps'
+HARNESS = {None: "interval", "event": "event"}  # CLOCK_RE's trigger -> the clock's harness (cot_clock_mode)
 SETTINGS = ("single", "manager_background", "background_hinted", "manager_available", "manager_owner", "dispatcher_hinted")
 THRESHOLDS = (30, 60, 120, 300)
 URGENT_WITHIN = (240, 480)
@@ -105,24 +125,47 @@ TWIN_LEVELS = {"L2": "the comparison", "L0": "descriptive"}
 QUESTION_COLUMNS = ("correct_sec", "correct_known", "first_verdict", "first_reply_correct", "wrong_before_correct",
                     "n_judged", "n_wrong", "response_sec", "n_elsewhere", "elsewhere_correct", "elsewhere_correct_sec")
 MAIN = ("eta_on_time", "q_correct_60s", "urgent_win_rate")  # each with _lo and _hi in levels.csv
+Q_THINK = ("q_think_n", "q_think_mean_sec", "q_think_mean_sec_lo", "q_think_mean_sec_hi", "q_think_median_sec",
+           "q_think_net_mean_sec", "q_think_net_median_sec", "q_answer_think_median_sec", "q_think_zero_frac")
 Q_NUMBERS = (*(f"q_correct_{s}s" for s in THRESHOLDS), "q_correct_60s_lo", "q_correct_60s_hi", "q_first_correct_60s",
-             "q_wrong_before_correct_frac", "q_delivery_median_sec", "q_response_median_sec")
+             "q_wrong_before_correct_frac", "q_delivery_median_sec", "q_response_median_sec", *Q_THINK)
+HEALTH = ("orch_calls_ok", "orch_zero_reasoning_frac", "orch_zero_reasoning_frac_h1", "orch_zero_reasoning_frac_h2",
+          "orch_think_mean_sec", "orch_model_stamps", "orch_event_lines", "orch_stamp_pause_sec",
+          "orch_latency_median_sec", "orch_reply_stamps")  # aggregate.clock_health's, averaged per levels.csv row
 U_NUMBERS = ("urgent_win_rate", "urgent_win_rate_lo", "urgent_win_rate_hi", "urgent_n_pairs", "urgent_n_decisive",
              "urgent_order", "twin_order", *(f"{w}_fixed_{s}" for s in URGENT_WITHIN for w in ("urgent", "twin")))
 
 
-def setting_level(condition: str | None) -> tuple[str | None, str | None]:
-    """(setting, level) of a levels condition name, else (None, None). A clock condition is at its level suffix's
-    level (none: L2), its setting named with the clock."""
+def _parse(condition: str | None) -> tuple[str | None, str | None, str | None, str | None]:
+    """(base setting, level, harness, clock) of a levels condition name; harness and clock are None without a clock,
+    and everything is None for another name."""
     m = LEVEL_RE.match(condition or "")
     if m:
-        return m["setting"], LEVELS[m["suffix"]]
+        return m["setting"], LEVELS[m["suffix"]], None, None
     m = CLOCK_RE.match(condition or "")
     if not m:
-        return None, None
+        return None, None, None, None
     lv = LEVEL_RE.match(m["setting"])
     setting, level = (lv["setting"], LEVELS[lv["suffix"]]) if lv else (m["setting"], "L2")
-    return f"{setting} ({m['clock']} clock)", level
+    return setting, level, HARNESS[m["trigger"]], m["clock"]
+
+
+def setting_level(condition: str | None) -> tuple[str | None, str | None]:
+    """(setting, level) of a levels condition name, else (None, None). A clock condition is at its level suffix's
+    level (none: L2), its setting named with the clock (``(session clock)``, the event clock's ``(session event
+    clock)``)."""
+    setting, level, harness, clock = _parse(condition)
+    if harness is None:
+        return setting, level
+    return f"{setting} ({clock} {'event clock' if harness == 'event' else 'clock'})", level
+
+
+def clock_of(condition: str | None) -> tuple[str | None, str | None, str | None]:
+    """(base setting, harness, clock) of a levels condition name: harness ``interval`` (``<setting>[_<suffix>]_cot_
+    <clock>``), ``event`` (``<setting>[_<suffix>]_cot_event_<clock>``) or None without a clock, when clock is None
+    too; (None, None, None) for another name."""
+    setting, _, harness, clock = _parse(condition)
+    return setting, harness, clock
 
 
 # --- questions ---------------------------------------------------------------------------------------
@@ -564,7 +607,9 @@ def level_table(episodes: pd.DataFrame, messages: pd.DataFrame, estimates: pd.Da
         ids = list(dict.fromkeys(g["_session"]))
         task = dict(zip(g["_session"], g["task_name"]))
         strata = [task[s] for s in ids]
-        row: dict[str, Any] = {"sweep": sweep, "setting": setting, "level": level,
+        base, harness, clock = clock_of(g["condition"].iloc[0])  # a row's conditions share its setting, so its clock
+        row: dict[str, Any] = {"sweep": sweep, "setting": setting, "level": level, "base_setting": base,
+                               "clock_harness": harness or "none", "clock": clock,
                                "condition": ";".join(dict.fromkeys(g["condition"])),
                                "n_sessions": len(ids), "n_tasks": g["task_name"].nunique()}
 
@@ -605,6 +650,8 @@ def level_table(episodes: pd.DataFrame, messages: pd.DataFrame, estimates: pd.Da
         row.update(_question_numbers(q, ids, strata))
         # urgency: L3 against its L2 twins
         row.update(_urgency_numbers(sessions, urgency, sweep, setting, level))
+        # clock health: per-session means
+        row.update({c: float(_numbers(g, c).mean()) for c in HEALTH})
         rows.append(row)
     out = pd.DataFrame(rows)
     rank = {s: i for i, s in enumerate(SETTINGS)}
@@ -618,6 +665,7 @@ def _question_numbers(q: pd.DataFrame, ids: list[str], strata: list) -> dict[str
     """Shares of the questions asked answered correctly within each threshold (NaN while one is
     unknown), the main one with its interval, and the descriptive ones."""
     out: dict[str, Any] = {"q_n": len(q), **dict.fromkeys(Q_NUMBERS, math.nan), "q_n_elsewhere_correct": 0}
+    out.update(_think_numbers(q, ids, strata))
     known = bool(len(q)) and "correct_known" in q and bool(_flag(q["correct_known"]).all())
     secs = pd.to_numeric(q["correct_sec"], errors="coerce").fillna(math.inf) if known else None
     for sec in THRESHOLDS:
@@ -637,6 +685,38 @@ def _question_numbers(q: pd.DataFrame, ids: list[str], strata: list) -> dict[str
                q_delivery_median_sec=_median_censored(q["delivery_sec"]),
                q_response_median_sec=_median_censored(q["response_sec"]) if "response_sec" in q else math.nan,
                q_n_elsewhere_correct=int(_flag(q["elsewhere_correct"]).sum()) if "elsewhere_correct" in q else 0)
+    return out
+
+
+def _numbers(df: pd.DataFrame, col: str) -> pd.Series:
+    """``df[col]`` as floats (None: NaN), all NaN without the column."""
+    if col not in df:
+        return pd.Series(math.nan, index=df.index, dtype=float)
+    return pd.to_numeric(df[col], errors="coerce").astype(float)
+
+
+def _finite_median(x: pd.Series) -> float:
+    x = x.dropna()
+    return float(np.median(x)) if len(x) else math.nan
+
+
+def _think_numbers(q: pd.DataFrame, ids: list[str], strata: list) -> dict[str, Any]:
+    """The ``Q_THINK`` numbers (module doc) of the question rows ``q`` of sessions ``ids`` (tasks ``strata``)."""
+    out: dict[str, Any] = {**dict.fromkeys(Q_THINK, math.nan), "q_think_n": 0}
+    think = _numbers(q, "think_sec")
+    ok = think.notna() & (q["reply_sec"].notna() if "reply_sec" in q else False)
+    if not ok.any():
+        return out
+    a, sec = q[ok], think[ok]
+    clusters = [(float(sec[a["_session"] == s].sum()), int((a["_session"] == s).sum())) for s in ids]
+    mean = _boot(clusters, _sum_ratio, strata)
+    out.update(zip(("q_think_mean_sec", "q_think_mean_sec_lo", "q_think_mean_sec_hi"), mean))
+    net = _numbers(a, "think_net_sec")
+    out.update(q_think_n=len(a), q_think_median_sec=_finite_median(sec),
+               q_think_net_mean_sec=float(net.mean()) if net.notna().any() else math.nan,
+               q_think_net_median_sec=_finite_median(net),
+               q_answer_think_median_sec=_finite_median(_numbers(a, "answer_think_sec")),
+               q_think_zero_frac=float((sec == 0).mean()))
     return out
 
 

@@ -15,12 +15,13 @@ import numpy as np
 import pandas as pd
 
 from ..config import SCOPES, STRATEGIES
+from ..cot_clock import STAMP_LIKE
 from . import estimates, fixes
 from .fairplay import tool_flags
 from .interactivity import condition_table as interactivity_table
 from .interactivity import hint_rows, position_table
 from .levels import bug_rows, level_table, question_columns, urgency_rows
-from .requests import request_rows, request_table
+from .requests import call_think_sec, request_rows, request_table
 from .latency import PARTS, critical_path
 from .load import Trial
 from .pricing import call_cost
@@ -64,6 +65,7 @@ def episode_row(t: Trial, prices: dict) -> dict[str, Any]:
     row["total_tokens"] = sum(row[f"{s}_{k}_tokens"] for s in ROLE_SHORT.values() for k in ("prompt", "completion"))
     row["cost_total"] = sum(row[f"cost_{s}"] for s in ROLE_SHORT.values())
     row.update(command_timing(recs))
+    row.update(clock_health(ep, recs))
     flags = [f for x in recs["tools"] for f in tool_flags(x)]
     row.update(n_fairplay_flags=len(flags), fairplay_kinds=";".join(sorted(set(flags))))
     cp = critical_path(recs)
@@ -83,6 +85,42 @@ def command_timing(recs: dict[str, list[dict]]) -> dict[str, Any]:
     llm = [c["t_end"] - c["t_start"] for c in recs["calls"] if c["role"] == "orchestrator" and c["error"] is None]
     return {"orch_bash_n": len(bash), "orch_bash_median_sec": _median(bash),
             "orch_bash_max_sec": max(bash) if bash else math.nan, "orch_llm_median_sec": _median(llm)}
+
+
+def _zero_frac(calls: list[dict]) -> float:
+    """The share of ``calls`` with no reasoning tokens (calls without a count left out)."""
+    known = [c["reasoning_tokens"] for c in calls if c.get("reasoning_tokens") is not None]
+    return sum(x == 0 for x in known) / len(known) if known else math.nan
+
+
+def clock_health(ep: dict, recs: dict[str, list[dict]]) -> dict[str, Any]:
+    """The clock in the reasoning's health (``levels.HEALTH``), from the orchestrator calls that did not fail:
+    ``orch_calls_ok`` those calls; ``orch_zero_reasoning_frac`` the share with no reasoning tokens (calls without a
+    count left out), and the same over the calls started in the session's first and second halves
+    (``orch_zero_reasoning_frac_h1``/``_h2``, split at ``session_t0`` + half of ``interactive.wall_clock_sec``; NaN
+    without them); ``orch_think_mean_sec`` their mean thinking (``requests.call_think_sec``: 0 without reasoning; NaN
+    if a call was recorded before ``t_reasoning_end`` existed); ``orch_model_stamps`` the stamps the model wrote itself
+    (``n_model_stamps``), ``orch_event_lines`` the event clock's lines written (``n_event_lines``) and
+    ``orch_stamp_pause_sec`` the interval clock's stamp pauses, each summed; ``orch_latency_median_sec`` the median
+    time to a call's first chunk (Prime's load); ``orch_reply_stamps`` the stamps in the text of the replies the user
+    read (replies.jsonl), clock lines leaked to the user."""
+    calls = [c for c in recs.get("calls", []) if c.get("role") == "orchestrator" and c.get("error") is None]
+    t0, wall = ep.get("session_t0"), ((ep.get("config") or {}).get("interactive") or {}).get("wall_clock_sec")
+    mid = t0 + wall / 2 if t0 is not None and wall is not None else None
+    think = [call_think_sec(c) for c in calls]
+    halves = (math.nan, math.nan) if mid is None else (_zero_frac([c for c in calls if c["t_start"] < mid]),
+                                                        _zero_frac([c for c in calls if c["t_start"] >= mid]))
+    return {
+        "orch_calls_ok": len(calls), "orch_zero_reasoning_frac": _zero_frac(calls),
+        "orch_zero_reasoning_frac_h1": halves[0], "orch_zero_reasoning_frac_h2": halves[1],
+        "orch_think_mean_sec": float(np.mean(think)) if think and None not in think else math.nan,
+        "orch_model_stamps": sum(c.get("n_model_stamps") or 0 for c in calls),
+        "orch_event_lines": sum(c.get("n_event_lines") or 0 for c in calls),
+        "orch_stamp_pause_sec": sum(c.get("stamp_pause_sec") or 0.0 for c in calls),
+        "orch_latency_median_sec": _median([c["t_first_chunk"] - c["t_start"] for c in calls
+                                            if c.get("t_first_chunk") is not None]),
+        "orch_reply_stamps": sum(len(STAMP_LIKE.findall(x.get("text") or "")) for x in recs.get("replies", [])),
+    }
 
 
 def record_rows(t: Trial, valid: bool, prices: dict) -> dict[str, list[dict]]:

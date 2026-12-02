@@ -18,8 +18,10 @@ import yaml
 
 from fakes import ORCH, SUB, FakeFactory, Reply, make_config, records, run_local, tc
 from subagents_bench.analysis.__main__ import main as analyze
-from subagents_bench.analysis.aggregate import condition_order
-from subagents_bench.analysis.load import load_trial
+from subagents_bench.analysis import clocks
+from subagents_bench.analysis.aggregate import condition_order, episode_row
+from subagents_bench.analysis.levels import HEALTH
+from subagents_bench.analysis.load import Trial, load_trial
 from subagents_bench.analysis.stats import bootstrap_mean, wilson
 from subagents_bench.analysis.validity import invalid_reason
 from subagents_bench.environment import AgentStopped
@@ -395,3 +397,157 @@ def test_a_heredoc_saved_to_a_scratch_file_edits_nothing_it_lists():
     assert tool_touches(scratch, ["pint/registry.py"]) == (False, False)
     into = {"name": "bash", "arguments": {"command": "cat <<EOF > pint/registry.py\nx = 1\nEOF"}}
     assert tool_touches(into, ["pint/registry.py"]) == (True, True)
+
+
+# --- the clocks in the reasoning: health and contrasts ------------------------------------------------
+
+
+def health_trial(tmp_path, key=True):
+    """An interactive episode (1000 s from T0 = 1e6, so halves split at T0 + 500) with four orchestrator calls that
+    did not fail, an interrupted one and a subagent's, and three replies, two with a stamp leaked into them."""
+    t0 = 1e6
+
+    def call(cid, start, first, end, tokens, role="orchestrator", error=None, **kw):
+        c = {"call_id": cid, "role": role, "agent_id": "orchestrator", "dispatch_id": None if role == "orchestrator"
+             else "d1", "model": "m", "t_start": t0 + start, "t_end": t0 + start + 30, "t_first_chunk": t0 + first,
+             "prompt_tokens": 100, "cached_tokens": 0, "completion_tokens": 10, "reasoning_tokens": tokens,
+             "stream_repairs": 0, "error": error, **kw}
+        if key:
+            c["t_reasoning_end"] = None if end is None else t0 + end
+        return c
+
+    calls = [call("c1", 10, 11, 15, 50, n_event_lines=2, stamp_pause_sec=1.5),
+             call("c2", 100, 100.5, None, 0, n_event_lines=3, n_model_stamps=1),
+             call("c3", 600, 602, None, 0, n_event_lines=1),
+             call("c4", 700, 703, 710, None),  # no reasoning count: left out of the shares
+             call("cut", 800, 801, None, 0, error="interrupted", n_event_lines=4, n_model_stamps=5),
+             call("s1", 50, 51, 60, 0, role="subagent", n_model_stamps=7)]
+    replies = [{"t": t0 + 200, "to": 1, "text": "Fixed #1 [3:20 elapsed] done"}, {"t": t0 + 300, "to": 2, "text": "ok"},
+               {"t": t0 + 400, "to": 3, "text": "[05:35:50 UTC] all good"}]
+    ep = {"config": {"tools": {}, "interactive": {"replies": True, "wall_clock_sec": 1000}}, "topology": "single",
+          "t_start": t0 - 5, "wall_clock_sec": 1005.0, "session_t0": t0, "exit_reason": "deadline"}
+    recs = {"calls": calls, "tools": [], "steps": [], "spawns": [], "dispatches": [], "arbitrations": [],
+            "replies": replies, "inbox": []}
+    return Trial(tmp_path, "s", 1, "background_hinted_cot_event_session", None, ep, recs)
+
+
+def test_clock_health_columns(tmp_path, analysis):
+    row = episode_row(health_trial(tmp_path), {"m": {"in": 1.0, "cached": 0.1, "out": 2.0}})
+    assert set(HEALTH) <= set(row)
+    # c1 50 tokens, c2 and c3 none, c4 unknown; c1 and c2 in the first half, c3 and c4 in the second
+    assert (row["orch_calls_ok"], row["orch_zero_reasoning_frac"]) == (4, pytest.approx(2 / 3))
+    assert (row["orch_zero_reasoning_frac_h1"], row["orch_zero_reasoning_frac_h2"]) == (0.5, 1.0)
+    assert row["orch_think_mean_sec"] == pytest.approx((4 + 0 + 0 + 7) / 4)  # no reasoning: 0
+    assert (row["orch_event_lines"], row["orch_model_stamps"], row["orch_stamp_pause_sec"]) == (6, 1, 1.5)
+    assert (row["orch_latency_median_sec"], row["orch_reply_stamps"]) == (pytest.approx(1.5), 2)
+    old = episode_row(health_trial(tmp_path, key=False), {})
+    assert math.isnan(old["orch_think_mean_sec"]) and old["orch_zero_reasoning_frac"] == pytest.approx(2 / 3)
+    # without the interactive wall clock (a batch episode): no halves; every episode has the columns
+    batch = health_trial(tmp_path)
+    batch.episode["config"]["interactive"] = None
+    row = episode_row(batch, {})
+    assert math.isnan(row["orch_zero_reasoning_frac_h1"]) and math.isnan(row["orch_zero_reasoning_frac_h2"])
+    eps = analysis[1]["episodes"]
+    assert set(HEALTH) <= set(eps.columns) and (eps["orch_event_lines"] == 0).all()
+    assert (eps["orch_calls_ok"] > 0).all()
+
+
+BATCHES = {"interval": ("clk", "fl"), "event": ("ev",)}
+
+
+def contrast_frames():
+    """Two batches, two settings, two sessions (tasks) per arm: the interval clock's sweep ``clk`` with final_levels'
+    ``fl`` as its control, the event clock's ``ev`` with its own; plus rows no arm takes."""
+    eps, msgs = [], []
+
+    def session(sweep, cond, trial, task, thinks, latency=1.0, valid=True, kind="question", reply=30.0, new=True):
+        job = f"{sweep}__r1__{cond}"
+        key = {"sweep": sweep, "job": job, "condition": cond, "task_name": task, "trial_name": trial, "valid": valid}
+        eps.extend([{**key, "orch_latency_median_sec": latency}] if new else [])
+        msgs.extend({**key, "kind": kind, "msg_id": i + 2, "reply_sec": reply, "think_sec": x,
+                     "think_net_sec": None if x is None else x / 2, "answer_think_sec": None if x is None else x / 4}
+                    for i, x in enumerate(thinks))
+
+    arms = {  # (batch sweep, condition suffix) -> per-session thinking of task-a and task-b
+        ("fl", "questions"): ([10, 20], [60]), ("clk", "cot_blank"): ([10], [30]),
+        ("clk", "cot_session"): ([40], [40, 40]), ("clk", "cot_utc"): ([0, 30], [30]),
+        ("ev", "questions"): ([20], [40]), ("ev", "cot_event_blank"): ([20], [20]),
+        ("ev", "cot_event_session"): ([80], [60, 70]), ("ev", "cot_event_utc"): ([20], [40])}
+    for (sweep, suffix), (a, b) in arms.items():
+        session(sweep, f"background_hinted_{suffix}", f"{sweep}-{suffix}-a", "task-a", a, latency=2.0)
+        session(sweep, f"background_hinted_{suffix}", f"{sweep}-{suffix}-b", "task-b", b, latency=4.0)
+    for sweep, suffix, x in (("fl", "questions", 10), ("clk", "cot_session", 30), ("ev", "questions", 10),
+                             ("ev", "cot_event_session", 50)):
+        for task in ("task-a", "task-b"):
+            session(sweep, f"manager_owner_{suffix}", f"{sweep}-mo-{suffix}-{task}", task, [x])
+    # in no arm: another level, the other harness's clock, an unlisted sweep, an invalid session; not counted: a
+    # status check, a question never answered, one whose records predate t_reasoning_end
+    session("clk", "background_hinted_eta_cot_session", "x1", "task-a", [999])
+    session("clk", "background_hinted_cot_event_session", "x2", "task-a", [999])
+    session("ev", "background_hinted_cot_session", "x3", "task-a", [999])
+    session("other", "background_hinted_questions", "x4", "task-a", [999])
+    session("ev", "background_hinted_cot_event_session", "x5", "task-a", [999], valid=False)
+    for kw in ({"thinks": [999], "kind": "status"}, {"thinks": [None], "reply": None}, {"thinks": [math.nan]}):
+        session("ev", "background_hinted_cot_event_session", "ev-cot_event_session-a", "task-a", new=False, **kw)
+    return pd.DataFrame(msgs), pd.DataFrame(eps)
+
+
+def test_clock_contrasts(tmp_path, capsys):
+    assert clocks.arm_of("clk", "background_hinted_cot_session", BATCHES) == ("interval", "background_hinted",
+                                                                               "session")
+    assert clocks.arm_of("fl", "manager_owner_questions", BATCHES) == ("interval", "manager_owner", "none")
+    assert clocks.arm_of("ev", "manager_owner_cot_event_utc", BATCHES) == ("event", "manager_owner", "utc")
+    for sweep, cond in (("clk", "background_hinted_cot_event_session"), ("ev", "background_hinted_cot_blank"),
+                        ("fl", "background_hinted_eta"), ("other", "background_hinted_questions"),
+                        ("clk", "background_hinted_baseline_cot_utc")):
+        assert clocks.arm_of(sweep, cond, BATCHES) is None, (sweep, cond)
+    msgs, eps = contrast_frames()
+    sessions = clocks.session_table(msgs, eps, BATCHES)
+    assert len(sessions) == 24 and not sessions["session"].str.startswith("x").any()
+    t = clocks.contrast_table(sessions)
+    assert list(t.columns) == list(clocks.COLUMNS)
+
+    def get(batch, term, metric="think_sec", scope="background_hinted"):
+        r = t[(t["batch"] == batch) & (t["term"] == term) & (t["metric"] == metric) & (t["scope"] == scope)]
+        assert len(r) == 1, (batch, term, metric, scope)
+        return r.iloc[0]
+
+    none = get("interval", "none")  # a ratio of sums: (10 + 20 + 60) / 3, not the mean of 15 and 60
+    assert (none["kind"], none["estimate"], none["n_sessions"], none["n_questions"]) == ("arm", 30, 2, 3)
+    assert none["lo"] < 30 < none["hi"]
+    assert (get("event", "session")["estimate"], get("event", "session")["n_questions"]) == (70, 3)  # 999s left out
+    assert get("interval", "utc", "think_zero")["estimate"] == pytest.approx(1 / 3)
+    assert get("interval", "utc", "think_net_sec")["estimate"] == 10 and get("event", "none", "answer_think_sec")[
+        "estimate"] == 7.5
+    sb, bn, en = get("interval", "session-blank"), get("interval", "blank-none"), get("event", "session-blank")
+    assert (sb["kind"], sb["estimate"], sb["n_sessions"], sb["n_questions"]) == ("contrast", 20, 4, 5)
+    assert (bn["estimate"], en["estimate"], get("event", "utc-none")["estimate"]) == (-10, 50, 0)
+    assert (sb["lo"], sb["hi"]) == (10, 30)  # blank's sessions: 10 and 30 s per question; session's always 40
+    cross = get(clocks.CROSS, "session-blank")
+    assert cross["estimate"] == pytest.approx(en["estimate"] - sb["estimate"]) and cross["n_sessions"] == 8
+    assert get(clocks.CROSS, "none")["estimate"] == 0  # the drift check: 30 s in both
+    pooled = get("interval", "session-none", scope=clocks.POOLED)
+    assert pooled["estimate"] == pytest.approx((120 + 60) / 5 - (90 + 20) / 5) and pooled["n_sessions"] == 8
+    mo = t[(t["scope"] == "manager_owner") & (t["metric"] == "think_sec")]
+    assert set(mo["term"]) == {"none", "session", "session-none"}  # only the arms it has
+    assert get("event", "session", "orch_latency_median_sec")["estimate"] == 3.0  # per session: (2 + 4) / 2
+    assert pd.isna(get("event", "session", "orch_latency_median_sec")["n_questions"])
+    # deterministic with seed 0; the task as a stratum leaves one session per stratum: no interval
+    pd.testing.assert_frame_equal(t, clocks.contrast_table(clocks.session_table(msgs, eps, BATCHES)))
+    by_task = clocks.contrast_table(sessions, strata=("batch", "arm", "setting", "task"))
+    assert by_task["lo"].isna().all() and list(by_task["estimate"]) == list(t["estimate"])
+    # the CLI on an analysis dir
+    msgs.to_csv(tmp_path / "messages.csv", index=False)
+    eps.to_csv(tmp_path / "episodes.csv", index=False)
+    args = [str(tmp_path), "--batch", "interval=clk,fl", "--batch", "event=ev", "--boot", "200"]
+    assert clocks.main(args) == 0
+    out = pd.read_csv(tmp_path / "clock_contrasts.csv")
+    assert len(out) == len(t) and "event-interval" in capsys.readouterr().out
+    assert out.set_index(["batch", "scope", "metric", "term"])["estimate"].equals(
+        t.set_index(["batch", "scope", "metric", "term"])["estimate"].astype(float))
+    with pytest.raises(SystemExit):
+        clocks.main([str(tmp_path), "--batch", "wall=clk"])
+    with pytest.raises(SystemExit):
+        clocks.main([str(tmp_path), "--batch", "interval=clk", "--batch", "event=clk"])
+    assert clocks.main([str(tmp_path / "none"), "--batch", "event=ev"]) == 2
+    assert clocks.main([str(tmp_path), "--batch", "event=nothing"]) == 2
