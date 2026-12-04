@@ -30,7 +30,7 @@ from .tools import ToolOutput
 
 ROLES = ("orchestrator", "subagent", "arbiter", "debate")
 KINDS = ("calls", "tools", "steps", "spawns", "dispatches", "arbitrations", "inbox", "replies", "snapshots",
-         "timers", "transcript")
+         "transcript")
 POLL_SEC = 0.2
 ABORT_GRACE_SEC = 2.0  # an interrupted call not unwound by then is abandoned (its thread ends on its own)
 CHARS_PER_TOKEN = 4.0  # an aborted call's prompt estimate when no earlier call of the agent reported usage
@@ -76,11 +76,10 @@ class Who:
 
 def complete_stoppable(client: Any, system: str, messages: list[Message], tools: list[ToolSpec],
                        stop: threading.Event, interrupt: Callable[[CallCancel], bool] | None = None,
-                       cancel: CallCancel | None = None, clock: Any = None) -> LLMResponse:
+                       cancel: CallCancel | None = None) -> LLMResponse:
     """``client.complete`` that is abandoned (AgentStopped) as soon as ``stop`` is set. With
-    ``interrupt`` (and its ``cancel``), the call is aborted once ``interrupt(cancel)`` is true (a
-    cause string, or True for ``message``; it becomes ``cancel.cause``): the stream is closed and
-    CallInterrupted raised (a reply that ends meanwhile is kept)."""
+    ``interrupt`` (and its ``cancel``), the call is aborted once ``interrupt(cancel)`` is true:
+    the stream is closed and CallInterrupted raised (a reply that ends meanwhile is kept)."""
     if stop.is_set():
         raise AgentStopped("episode stopped")
     box: dict[str, Any] = {}
@@ -88,10 +87,8 @@ def complete_stoppable(client: Any, system: str, messages: list[Message], tools:
 
     def target() -> None:
         try:
-            kw: dict[str, Any] = {} if cancel is None else {"cancel": cancel}
-            if clock is not None:  # the clock in the reasoning (cot_clock.py)
-                kw["clock"] = clock
-            box["r"] = client.complete(system, messages, tools, **kw)
+            box["r"] = (client.complete(system, messages, tools) if cancel is None
+                        else client.complete(system, messages, tools, cancel=cancel))
         except BaseException as e:  # re-raised in the caller's thread
             box["e"] = e
         finally:
@@ -104,9 +101,7 @@ def complete_stoppable(client: Any, system: str, messages: list[Message], tools:
             if cancel is not None:
                 cancel.cancel()  # close the stream rather than leave it running
             raise AgentStopped("episode stopped during an LLM call")
-        cause = cancel is not None and t_cancel is None and interrupt is not None and interrupt(cancel)
-        if cause:
-            cancel.cause = cause if isinstance(cause, str) else "message"
+        if cancel is not None and t_cancel is None and interrupt is not None and interrupt(cancel):
             cancel.cancel()
             t_cancel = time.time()
         if t_cancel is not None and time.time() - t_cancel > ABORT_GRACE_SEC:
@@ -203,25 +198,21 @@ class EpisodeRecorder:
         })
 
     def llm(self, who: Who, client: Any, system: str, messages: list[Message], tools: list[ToolSpec],
-            step: int, interrupt: Callable[[CallCancel], bool] | None = None,
-            clock: Any = None) -> tuple[LLMResponse, str]:
+            step: int, interrupt: Callable[[CallCancel], bool] | None = None) -> tuple[LLMResponse, str]:
         """One recorded, stop-aware LLM call -> (response, call_id). A provider or billing
         failure of any role stops the episode (fail-fast) and is re-raised. With ``interrupt``
         (interactive interrupts) the call is aborted once it says so: recorded with error and
-        finish_reason ``interrupted``, its ``interrupt_cause`` and estimated tokens, then
-        CallInterrupted is re-raised carrying ``call_id`` and ``cancel`` (the partial reply).
-        With ``clock`` (the clock in the reasoning, cot_clock.py) the record adds the clock's fields,
-        and a stop closes the call's stream (a cancel) rather than leave its segments running."""
+        finish_reason ``interrupted`` and estimated tokens, then CallInterrupted is re-raised."""
         call_id = self.new_id("call")
         base = {"call_id": call_id, **who.fields(), "step": step, "model": client.cfg.model}
-        cancel = CallCancel() if interrupt is not None or clock is not None else None
+        cancel = CallCancel() if interrupt is not None else None
         t0 = time.time()
         try:
-            r = complete_stoppable(client, system, list(messages), tools, self.stop_event, interrupt, cancel, clock)
+            r = complete_stoppable(client, system, list(messages), tools, self.stop_event, interrupt, cancel)
         except CallInterrupted as e:
             self.write("calls", {**base, **self._interrupted(who, cancel, system, messages, tools), "t_start": t0,
                                  "t_end": time.time()})
-            e.call_id, e.cancel = call_id, cancel
+            e.call_id = call_id
             raise
         except BaseException as e:
             self.write("calls", {
@@ -235,22 +226,13 @@ class EpisodeRecorder:
                 self.fail(e)
             raise
         self.write("calls", {
-            **base, "t_start": r.t_start, "t_first_chunk": r.t_first_chunk, "t_reasoning_end": r.t_reasoning_end,
-            "t_end": r.t_end,
+            **base, "t_start": r.t_start, "t_first_chunk": r.t_first_chunk, "t_end": r.t_end,
             "prompt_tokens": r.prompt_tokens, "cached_tokens": r.cached_tokens, "completion_tokens": r.completion_tokens,
             "reasoning_tokens": r.reasoning_tokens, "finish_reason": r.finish_reason, "n_tool_calls": len(r.tool_calls),
             "n_attempts": r.n_attempts, "backoff_sec": r.backoff_sec, "stream_repairs": r.stream_repairs,
-            "one_call_retry": r.one_call_retry, "error": None, "n_chunks": r.n_chunks,
-            "tokens_estimated": r.tokens_estimated,
-            **({"n_segments": r.n_segments, "n_stamps": r.n_stamps, "segment_prompt_tokens": r.segment_prompt_tokens,
-                "stamp_pause_sec": r.stamp_pause_sec, "n_dropped_tokens": r.n_dropped_tokens,
-                "reasoning_after_cuts": r.reasoning_after_cuts, "n_model_stamps": r.n_model_stamps,
-                "stamp_times": r.stamp_times,
-                **({"n_event_lines": r.n_event_lines, "cot_events": r.cot_events,
-                    "n_model_event_lines": r.n_model_event_lines} if r.cot_events is not None else {})}
-               if r.n_segments else {}),
+            "one_call_retry": r.one_call_retry, "error": None, "n_chunks": r.n_chunks, "tokens_estimated": False,
         })
-        if r.prompt_tokens and cancel is not None:
+        if r.prompt_tokens and interrupt is not None:
             with self._lock:
                 self._last_prompt[who.agent_id] = (prompt_chars(system, messages, tools), r.prompt_tokens)
                 if r.completion_tokens and r.n_chunks:
@@ -273,30 +255,23 @@ class EpisodeRecorder:
             last = self._last_prompt.get(who.agent_id)
             tok, chunks = self._chunk_tokens.get(who.agent_id, (0, 0))
         per_chunk = tok / chunks if chunks else TOKENS_PER_CHUNK
-        # the prompt and the output each from usage where it has them (a clocked call's reply counts its tokens as
-        # they stream; on Prime its prompt comes only with a finished segment), else estimated
         if usage.get("prompt_tokens"):
             prompt, cached = usage["prompt_tokens"], (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+            completion = usage.get("completion_tokens") or round(part["chunks"] * per_chunk)
+            reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+            estimated = not usage.get("completion_tokens")
         else:
             prompt = round(chars * last[1] / last[0]) if last else round(chars / CHARS_PER_TOKEN)
             cached = min(last[1], prompt) if last else 0
-        if usage.get("completion_tokens"):
-            completion = usage["completion_tokens"]
-            reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
-        else:
-            completion = round(part["chunks"] * per_chunk)
-            reasoning = ((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") if usage.get("prompt_tokens")
-                         else round(part["reasoning_chunks"] * per_chunk))
-        estimated = not (usage.get("prompt_tokens") and usage.get("completion_tokens"))
+            completion, estimated = round(part["chunks"] * per_chunk), True
+            reasoning = round(part["reasoning_chunks"] * per_chunk)
         return {
             "t_first_chunk": cancel.t_first, "prompt_tokens": prompt, "cached_tokens": cached,
             "completion_tokens": completion, "reasoning_tokens": reasoning, "finish_reason": "interrupted",
-            "interrupt_cause": cancel.cause,
             "n_tool_calls": 0, "n_attempts": cancel.n_attempts, "backoff_sec": cancel.backoff_sec,
             "stream_repairs": 0, "one_call_retry": False, "error": "interrupted", "n_chunks": part["chunks"],
             "tokens_estimated": estimated, "partial_text_chars": part["text_chars"],
             "partial_reasoning_chars": part["reasoning_chars"], "prompt_chars": chars,
-            **(fields() if callable(fields := getattr(cancel.acc, "record_fields", None)) else {}),
         }
 
     def tool(self, who: Who, step: int, call_id: str, tc: ToolCall, run: Callable[[], ToolOutput]) -> ToolOutput:
@@ -363,14 +338,7 @@ class EpisodeRecorder:
                 self.episode.update(n_hints=len(hints),
                                     n_hints_delivered=sum(1 for h in hints if h["t_delivered"] is not None),
                                     n_questions=sum(1 for r in self.records["inbox"] if r["kind"] == "question"),
-                                    n_replies=len(self.records["replies"]),
-                                    n_timers=len(self.records["timers"]),
-                                    n_timers_fired=sum(1 for t in self.records["timers"] if t["t_fire"] <= t["t_end"]),
-                                    n_timers_delivered=sum(1 for t in self.records["timers"]
-                                                           if t["outcome"] == "delivered"),
-                                    n_timer_interrupts=sum(1 for c in calls if c.get("interrupt_cause") == "timer"),
-                                    n_cot_stamps=sum(c.get("n_stamps") or 0 for c in calls),
-                                    n_cot_event_lines=sum(c.get("n_event_lines") or 0 for c in calls))
+                                    n_replies=len(self.records["replies"]))
             self._write_episode()
             return self.episode
 

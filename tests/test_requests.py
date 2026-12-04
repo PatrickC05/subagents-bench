@@ -20,8 +20,7 @@ from fakes import ORCH, FakeFactory, Reply, assert_consistent, make_config, merg
 from subagents_bench import hints as hints_mod
 from subagents_bench.analysis.__main__ import main as analyze
 from subagents_bench.analysis.load import Trial
-from subagents_bench.analysis.levels import level_table
-from subagents_bench.analysis.requests import THINK_COLUMNS, request_rows, request_table
+from subagents_bench.analysis.requests import request_rows, request_table
 from subagents_bench.config import ConfigError
 from subagents_bench.environment import LocalShellEnvironment
 from subagents_bench.hints import (HintError, Question, fetch_source, generate_questions, judge_answer, load_questions,
@@ -698,98 +697,6 @@ def test_request_table(tmp_path):
     assert (c["status_reply_median_sec"], c["urgent_first_frac"]) == (15, 1.0)
     rows["valid"] = False
     assert request_table(rows).empty and request_table(pd.DataFrame()).empty
-
-
-# --- thinking before answering and the event clock --------------------------------------------------
-
-
-def call(cid, t_start, t_end, first=None, end=None, role="orchestrator", error=None, pause=0.0, tokens=0, lines=0,
-         key=True):
-    """An LLM call record (times after T0); ``end``: when its reasoning ended (None: no reasoning); without ``key``
-    written before t_reasoning_end existed."""
-    c = {"call_id": cid, "role": role, "agent_id": "orchestrator" if role == "orchestrator" else "sub-1",
-         "t_start": T0 + t_start, "t_end": T0 + t_end, "t_first_chunk": None if first is None else T0 + first,
-         "error": error, "reasoning_tokens": tokens, "stamp_pause_sec": pause, "n_event_lines": lines}
-    if key:
-        c["t_reasoning_end"] = None if end is None else T0 + end
-    return c
-
-
-def thinking_trial(tmp_path, q2_end=126.0, q4_end=310.0, key=True, calls=True):
-    """Bug #1 (delivered 1 s), question #2 (81 s; answered by the reply tool at 130 s, step 5), status check #3
-    (201 s; first reply after it 240 s, step 7), question #4 (301 s; answered as text at 330 s, step 9), question #5
-    never answered; the orchestrator calls around them."""
-    inbox = [msg(1, "hint", 0, 0, "b0"), msg(2, "question", 0, 80, question="Q2?"), msg(3, "status", 0, 200),
-             msg(4, "question", 1, 300, question="Q4?"), msg(5, "question", 2, 500, question="Q5?")]
-    replies = [{**rep(50, 1, eta=5), "step": 2}, {**rep(130, 2, "A2"), "step": 5, "via": "tool"},
-               {**rep(240, 1, eta=3), "step": 7}, {**rep(330, 4, "A4"), "step": 9, "via": "text"}]
-    t = synthetic_trial(tmp_path, inbox, replies, {}, t_end=1800.0)
-    recs = [call("c1", 2, 49, 3, 13, key=key),
-            call("before", 75, 84, 76, 80, key=key),  # started before #2's delivery: could not see it
-            call("c3", 82, 95, 83, 90, pause=2.0, tokens=100, lines=3, key=key),
-            call("c4", 100, 110, 101, None, lines=2, key=key),  # no reasoning: 0
-            call("cut", 111, 112, 111.5, 112, error="interrupted", key=key),
-            call("sub", 100, 120, 101, 119, role="subagent", key=key),
-            call("c5", 115, 129, 116, q2_end, tokens=50, lines=1, key=key),  # the reply tool's call
-            call("after", 131, 140, 132, 139, key=key),
-            call("c7", 205, 239, 206, 216, key=key),
-            call("c9", 302, 330.005, 303, q4_end, key=key)]  # its text reply is recorded just after it
-    t.records.update(calls=recs if calls else [], steps=[{"step": n, "call_id": c} for n, c in
-                                                         ((2, "c1"), (5, "c5"), (7, "c7"), (9, "c9"))])
-    return t
-
-
-def test_thinking_before_answering(tmp_path):
-    """think_sec sums, over the orchestrator calls from a message's delivery to its first reply (not failed), the time
-    from the first chunk to the end of the reasoning (none: 0); think_net_sec less the stamp pauses; answer_think_sec
-    the reply step's call. Unanswered: None; records without t_reasoning_end: NaN, never 0."""
-    keys = {"sweep": "s", "job": "s__r1__manager_owner_cot_event_utc", "condition": "manager_owner_cot_event_utc",
-            "task_name": "task-a"}
-    rows = {r["msg_id"]: r for r in request_rows(thinking_trial(tmp_path / "a"), {**keys, "trial_name": "a"}, True)}
-    q2, q4, q5, s3, b1 = rows[2], rows[4], rows[5], rows[3], rows[1]
-    # c3 (7 s, 2 s of stamp pauses), c4 (no reasoning), c5 (10 s); not the call before delivery, the interrupted one,
-    # the subagent's or the one after the reply
-    assert (q2["think_answered"], q2["think_sec"], q2["think_net_sec"], q2["answer_think_sec"]) == (True, 17, 15, 10)
-    assert (q2["think_first_call_sec"], q2["think_n_calls"], q2["think_n_reasoned"]) == (7, 3, 2)
-    assert (q2["think_reasoning_tokens"], q2["think_event_lines"]) == (150, 6)
-    assert (q4["think_sec"], q4["answer_think_sec"], q4["think_n_calls"]) == (7, 7, 1)  # a text reply's call
-    assert (q5["think_answered"], *(q5[c] for c in THINK_COLUMNS)) == (False, *[None] * len(THINK_COLUMNS))
-    assert (s3["think_sec"], s3["answer_think_sec"]) == (10, 10)  # to the first reply of any kind after it
-    assert (b1["think_sec"], b1["answer_think_sec"], b1["think_n_calls"]) == (10, 10, 1)  # to its first reply
-    # recorded before t_reasoning_end existed (2cc5806): unknown, not 0; no calls records: unknown too
-    for kw in ({"key": False}, {"calls": False}):
-        old = {r["msg_id"]: r for r in request_rows(thinking_trial(tmp_path / next(iter(kw)), **kw), keys, True)}
-        assert old[2]["think_answered"] and all(old[2][c] is None for c in THINK_COLUMNS)
-        assert all(old[4][c] is None for c in THINK_COLUMNS)
-    # levels.csv: the mean per question with its interval (a ratio of sums over sessions), the share with none
-    other = thinking_trial(tmp_path / "b", q2_end=120.0, q4_end=None)  # #2: 7 + 0 + 4 s; #4 no reasoning
-    msgs = pd.DataFrame([r for name, t in (("a", thinking_trial(tmp_path / "c")), ("b", other))
-                         for r in request_rows(t, {**keys, "trial_name": name}, True)])
-    eps = pd.DataFrame([{**keys, "trial_name": name, "valid": True} for name in ("a", "b")])
-    lv = level_table(eps, msgs, pd.DataFrame(), pd.DataFrame(), [], pd.DataFrame()).iloc[0]
-    assert (lv["setting"], lv["q_n"], lv["q_think_n"]) == ("manager_owner (utc event clock)", 6, 4)
-    assert lv["q_think_mean_sec"] == pytest.approx((17 + 7 + 11 + 0) / 4)
-    assert lv["q_think_mean_sec_lo"] < lv["q_think_mean_sec"] < lv["q_think_mean_sec_hi"]
-    assert (lv["q_think_zero_frac"], lv["q_think_median_sec"]) == (0.25, 9.0)
-    assert lv["q_think_net_mean_sec"] == pytest.approx((15 + 7 + 9 + 0) / 4) and lv["q_answer_think_median_sec"] == 5.5
-
-
-def test_event_lines_do_not_acknowledge_a_bug(tmp_path):
-    """The event clock's line announcing bug #2 (the first n_event_lines lines of a turn's reasoning) is not the
-    agent naming it: the acknowledgement is the later turn whose own reasoning does."""
-    inbox = [msg(1, "hint", 0, 0, "b0"), msg(2, "hint", 1, 240, "b1")]
-    t = synthetic_trial(tmp_path, inbox, [rep(300, 2, eta=5)], {})
-    turns = [(250, "c1", "[4:00 elapsed] message #2 received"),
-             (255, "c2", "[4:05 elapsed] wait started\n[4:05 elapsed] wait ended"),
-             (260, "c3", "[4:10 elapsed] bash ended\nLooking at #2 now.")]
-    (t.dir / "agent" / "transcript.jsonl").write_text("".join(json.dumps(
-        {"t": T0 + at, "agent_id": "orchestrator", "role": "orchestrator", "msg_role": "assistant", "call_id": cid,
-         "content": "", "reasoning": text, "tool_calls": []}) + "\n" for at, cid, text in turns))
-    t.records["calls"] = [call("c1", 245, 250, lines=1), call("c2", 252, 255, lines=2), call("c3", 256, 260, lines=1)]
-    b2 = {r["msg_id"]: r for r in request_rows(t, {}, True)}[2]
-    assert (b2["reply_sec"], b2["user_reply_sec"]) == (20, 60)
-    t.records["calls"] = []  # without the counts every line would be the agent's: the bias the fix removes
-    assert {r["msg_id"]: r for r in request_rows(t, {}, True)}[2]["reply_sec"] == 10
 
 
 # --- questions about the code ------------------------------------------------------------------------

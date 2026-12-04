@@ -16,9 +16,9 @@ import pytest
 from subagents_bench.analysis import estimates as estimates_mod
 from subagents_bench.analysis import fixes as fixes_mod
 from subagents_bench.analysis.__main__ import main as analyze
-from subagents_bench.analysis.levels import (HEALTH, bug_rows, change_after, clock_of, file_diffs, level_table,
-                                             order_score, question_columns, setting_level, summary_text, urgency_rows,
-                                             verdict, win)
+from subagents_bench.analysis.levels import (bug_rows, change_after, file_diffs, level_table, order_score,
+                                             question_columns, setting_level, summary_text, urgency_rows, verdict,
+                                             win)
 from subagents_bench.analysis.load import Trial
 from subagents_bench.analysis.stats import cluster_bootstrap
 
@@ -31,12 +31,6 @@ SUFFIX = {"L0": "baseline", "L1": "eta", "L2": "questions", "L3": "urgent"}
     ("background_hinted_questions", ("background_hinted", "L2")), ("single_urgent", ("single", "L3")),
     ("single_requests", (None, None)), ("single_bugsonly", (None, None)), ("baseline", (None, None)),
     ("single_eta_x", (None, None)), ("", (None, None)), (None, (None, None)),
-    ("background_hinted_cot_session", ("background_hinted (session clock)", "L2")),
-    ("manager_owner_cot_blank", ("manager_owner (blank clock)", "L2")), ("single_cot_wall", (None, None)),
-    ("manager_owner_baseline_cot_utc", ("manager_owner (utc clock)", "L0")),
-    ("background_hinted_eta_cot_session", ("background_hinted (session clock)", "L1")),
-    ("manager_background_questions_cot_blank", ("manager_background (blank clock)", "L2")),
-    ("manager_owner_eta_cot_wall", (None, None)),
 ])
 def test_setting_level(condition, want):
     assert setting_level(condition) == want
@@ -553,78 +547,3 @@ def test_analysis_writes_the_levels_tables(tmp_path, monkeypatch, capsys):
     assert l3["q_correct_60s"] == 0.5 and l3["eta_on_time"] == 1.0
     assert math.isnan(lv.loc[("lv", "single", "L0"), "eta_on_time"]) and lv.loc[("lv", "single", "L0"), "n_timed"] == 0
     assert l3["urgent_order"] == 0.5 and l3["twin_order"] == 0.0  # b0 at 400 s: before r2's and the twins' b1
-
-
-# --- the event clock ---------------------------------------------------------------------------------
-
-
-def test_event_clock_names():
-    """An event-clock condition is its setting at L2, named with the clock; the interval clock's names and the no-clock
-    control keep theirs; clock_of splits a name into its base setting, harness and clock."""
-    assert setting_level("manager_owner_cot_event_utc") == ("manager_owner (utc event clock)", "L2")
-    assert setting_level("background_hinted_cot_event_session") == ("background_hinted (session event clock)", "L2")
-    assert setting_level("manager_background_cot_event_blank") == ("manager_background (blank event clock)", "L2")
-    assert setting_level("manager_owner_cot_event_labels") == ("manager_owner (labels event clock)", "L2")
-    assert clock_of("background_hinted_cot_event_labels") == ("background_hinted", "event", "labels")
-    assert setting_level("background_hinted_cot_session") == ("background_hinted (session clock)", "L2")
-    assert setting_level("manager_background_questions") == ("manager_background", "L2")
-    assert setting_level("manager_owner_eta_cot_event_utc") == ("manager_owner (utc event clock)", "L1")
-    for name in ("manager_owner_cot_event_wall", "manager_owner_cot_events_utc", "manager_owner_cot_event"):
-        assert setting_level(name) == (None, None), name
-    assert clock_of("manager_owner_cot_event_utc") == ("manager_owner", "event", "utc")
-    assert clock_of("background_hinted_cot_blank") == ("background_hinted", "interval", "blank")
-    assert clock_of("manager_background_baseline_cot_session") == ("manager_background", "interval", "session")
-    assert clock_of("manager_background_questions") == ("manager_background", None, None)
-    assert clock_of("single_urgent") == ("single", None, None)
-    assert clock_of("single_requests") == (None, None, None) and clock_of(None) == (None, None, None)
-
-
-def test_event_clock_levels_rows():
-    """final_levels' <setting>_questions and the event batch's stay separate levels.csv rows (grouped by sweep), the
-    event clock has its own; each row names its base setting, harness and clock, gets the thinking numbers over the
-    answered questions with a known think_sec, and averages the sessions' clock health."""
-    fl, ev = "final_levels-m", "swe_interactive_cot_events-m"
-    none, utc = "manager_background_questions", "manager_background_cot_event_utc"
-    sessions = [(fl, none, "f1", "task-a"), (fl, none, "f2", "task-b"), (ev, none, "e1", "task-a"),
-                (ev, none, "e2", "task-b"), (ev, utc, "u1", "task-a"), (ev, utc, "u2", "task-a")]
-
-    def keys(sweep, cond, trial, task):
-        return {"sweep": sweep, "job": f"{sweep}__r1__{cond}", "condition": cond, "task_name": task,
-                "trial_name": trial, "valid": True}
-
-    health = {"u1": {"orch_zero_reasoning_frac": 0.5, "orch_event_lines": 100},
-              "u2": {"orch_zero_reasoning_frac": 0.3, "orch_event_lines": 300}}
-    eps = pd.DataFrame([{**keys(*s), **health.get(s[2], {})} for s in sessions])
-
-    def q(s, think, net=None, answer=None, reply=30.0):
-        return {**keys(*s), "kind": "question", "reply_sec": reply, "delivery_sec": 1.0, "think_sec": think,
-                "think_net_sec": think if net is None else net, "answer_think_sec": answer}
-
-    u1, u2 = sessions[4], sessions[5]
-    msgs = pd.DataFrame([q(u1, 10.0, answer=4.0), q(u1, 0.0, answer=0.0), q(u2, 20.0, net=14.0, answer=8.0),
-                         q(u2, None, reply=None),  # never answered
-                         q(u2, math.nan),  # answered, its calls recorded before t_reasoning_end existed
-                         q(sessions[0], 5.0), q(sessions[2], 50.0), q(sessions[3], 70.0)])
-    t = level_table(eps, msgs, pd.DataFrame(), pd.DataFrame(), [], pd.DataFrame()).set_index(["sweep", "setting",
-                                                                                               "level"])
-    assert sorted(t.index) == [(fl, "manager_background", "L2"), (ev, "manager_background", "L2"),
-                               (ev, "manager_background (utc event clock)", "L2")]
-    ctl, fctl, clk = t.loc[(ev, "manager_background", "L2")], t.loc[(fl, "manager_background", "L2")], \
-        t.loc[(ev, "manager_background (utc event clock)", "L2")]
-    assert (ctl["n_sessions"], fctl["n_sessions"], clk["n_sessions"]) == (2, 2, 2)  # never pooled
-    assert (clk["base_setting"], clk["clock_harness"], clk["clock"]) == ("manager_background", "event", "utc")
-    assert (ctl["base_setting"], ctl["clock_harness"]) == ("manager_background", "none") and pd.isna(ctl["clock"])
-    assert (clk["q_n"], clk["q_think_n"], ctl["q_think_n"], fctl["q_think_n"]) == (5, 3, 2, 1)
-    assert clk["q_think_mean_sec"] == pytest.approx(10.0) and clk["q_think_median_sec"] == 10.0
-    assert clk["q_think_mean_sec_lo"] < 10.0 < clk["q_think_mean_sec_hi"]  # u1 5 s, u2 20 s per question (one task)
-    assert math.isnan(ctl["q_think_mean_sec_lo"])  # one session per task: nothing to resample
-    assert (clk["q_think_net_mean_sec"], clk["q_think_net_median_sec"]) == (8.0, 10.0)
-    assert (clk["q_answer_think_median_sec"], clk["q_think_zero_frac"]) == (4.0, pytest.approx(1 / 3))
-    assert (ctl["q_think_mean_sec"], ctl["q_think_zero_frac"]) == (60.0, 0.0)
-    assert clk["orch_zero_reasoning_frac"] == pytest.approx(0.4) and clk["orch_event_lines"] == 200
-    assert math.isnan(ctl["orch_zero_reasoning_frac"]) and set(HEALTH) <= set(t.columns)
-    # without the think columns (an older messages.csv): no thinking numbers, the same columns
-    old = level_table(eps, msgs.drop(columns=["think_sec", "think_net_sec", "answer_think_sec"]), pd.DataFrame(),
-                      pd.DataFrame(), [], pd.DataFrame())
-    assert list(old.columns) == list(t.reset_index().columns)
-    assert (old["q_think_n"] == 0).all() and old["q_think_mean_sec"].isna().all()

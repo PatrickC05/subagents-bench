@@ -38,9 +38,6 @@ class Fake:
         self.times = tmp / "harbor_times.jsonl"  # start/end of each harbor call
         self.failing: dict[str, str] = {}  # model -> error the probe reports
         self.pinged: list[str] = []
-        self.pinged_clocked: list[str] = []  # ping(m, clocked=True): through the clock in the reasoning
-        self.pinged_events: list[str] = []  # ping(m, clocked=True, events=True): through the event clock
-        self.paritied: list[str] = []  # parity(m): a model whose prompt the clock renders (chat_format)
         self.set()
 
     def set(self, **modes: str) -> None:
@@ -61,12 +58,8 @@ class Fake:
             most = max(most, n)
         return most
 
-    def parity(self, m) -> str | None:
-        self.paritied.append(m.model)
-        return None
-
-    def ping(self, m, clocked: bool = False, events: bool = False) -> str | None:
-        (self.pinged_events if events else self.pinged_clocked if clocked else self.pinged).append(m.model)
+    def ping(self, m) -> str | None:
+        self.pinged.append(m.model)
         return self.failing.get(m.model)
 
 
@@ -85,7 +78,6 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_HARBOR_TIMES", str(f.times))
     monkeypatch.setattr(sweep, "POLL_SEC", 0.05)
     monkeypatch.setattr(sweep, "ping", f.ping)
-    monkeypatch.setattr(sweep, "parity", f.parity)
     monkeypatch.setattr(sweep, "harbor_bin", lambda: str(bin_dir / "harbor"))  # never the venv's real harbor
     return f
 
@@ -1151,164 +1143,3 @@ def test_prime_model_files_load_and_match_the_prices(model):
 def test_bad_model_configs(tmp_path, over, msg):
     with pytest.raises(ConfigError, match=msg):
         sweep.load_spec(make_spec(tmp_path, overrides={"orchestrator": over}))
-
-
-# --- response timers on a local model ------------------------------------------------------------
-
-
-def test_preflight_needs_no_key_for_a_local_vllm_model(fake, tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("VLLM_API_KEY", raising=False)
-    model = tmp_path / "local.yaml"
-    model.write_text(yaml.safe_dump({"model": "Qwen/Qwen3-32B", "provider": "vllm"}))
-    s = sweep.load_spec(make_spec(tmp_path, conditions={"single": {"topology": "single"}}), model=model)
-    sweep.preflight(s)
-    out = capsys.readouterr().out
-    assert "VLLM_API_KEY" not in out and "[PASS] request Qwen/Qwen3-32B" in out
-
-
-def test_a_sweep_with_the_clock_needs_raw_completions(fake, tmp_path, capsys):
-    """Without --model's vLLM model or Prime model with a chat_format, `sweep` refuses at once (preflight may be
-    skipped); preflight checks it and makes one request through the clock, and for a chat_format model checks
-    that the clock's rendering is the chat endpoint's prompt."""
-    path = make_spec(tmp_path, dataset=None, dataset_path="tasks",
-                     conditions={"clock": {"topology": "single", "interactive": {"cot_clock": "session"}}})
-    make_tasks(path.parent / "tasks")
-    spec = sweep.load_spec(path)
-    assert go(spec) == 2 and fake.calls() == [] and not (spec.jobs_dir / "sweep_manifest.jsonl").exists()
-    assert "clock: interactive.cot_clock needs an orchestrator served through raw completions" in capsys.readouterr().out
-    assert sweep.preflight(spec) == 1 and fake.pinged_clocked == []
-    assert "needs an orchestrator served through raw completions" in capsys.readouterr().out
-    model = tmp_path / "local.yaml"
-    model.write_text(yaml.safe_dump({"model": "Qwen/Qwen3.5-9B", "provider": "vllm"}))
-    local = sweep.load_spec(path, model=model)
-    sweep.preflight(local)
-    out = capsys.readouterr().out
-    assert fake.pinged_clocked == ["Qwen/Qwen3.5-9B"] and "raw completions" not in out and fake.paritied == []
-    assert "[PASS] request Qwen/Qwen3.5-9B with the clock in the reasoning" in out
-    prime = sweep.load_spec(path, model=REPO / "configs/prime/models/deepseek-v4.1-flash-1017.yaml")
-    sweep.preflight(prime)
-    out = capsys.readouterr().out
-    assert fake.paritied == ["deepseek/deepseek-v4.1-flash-1017"] and "raw completions" not in out
-    assert "[PASS] prompt of deepseek/deepseek-v4.1-flash-1017 rendered as deepseek-v4.1" in out
-
-
-def test_cot_clock_sweeps_load():
-    """Each condition differs from its final_levels twin (the same setting and level) only in its clock: L0 and L1
-    as <setting>_baseline_cot_<clock> and <setting>_eta_cot_<clock>, L2 as <setting>_cot_<clock>; a sweep's own models are
-    on Sail (chat only), so the clock needs --model with DeepSeek on Prime or a vLLM model (preflight's check, and
-    the session's)."""
-    for model, name in (("prime/models/deepseek-v4.1-flash-1017.yaml", "deepseek/deepseek-v4.1-flash-1017"),
-                        ("vllm/models/qwen3.5-9b.yaml", "Qwen/Qwen3.5-9B")):
-        spec = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml", model=REPO / "configs" / model)
-        assert not [p for p in sweep.check_interactive(spec) if "cot_clock" in p]
-        assert [m.model for m in sweep.clock_models(spec)] == [name]
-    spec = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml",
-                           model=REPO / "configs/vllm/models/qwen3.5-9b.yaml")
-    levels = sweep.load_spec(REPO / "configs/sweeps/final_levels.yaml", model=REPO / "configs/vllm/models/qwen3.5-9b.yaml")
-    settings = ("background_hinted", "manager_background", "manager_owner")
-    clocks = ("session", "utc", "blank")
-    assert sorted(spec.configs) == sorted(f"{s}{lv}_cot_{c}" for s in settings for lv in ("_baseline", "_eta", "")
-                                          for c in clocks)
-    assert spec.tasks == levels.tasks and spec.name == "swe_interactive_cot_clock-qwen3.5-9b"
-    for name, cfg in spec.configs.items():
-        base = re.sub(r"_cot_\w+$", "", name)
-        twin = levels.configs[base if re.search(r"_(baseline|eta)$", base) else f"{base}_questions"].to_dict()
-        mine = cfg.to_dict()
-        assert (mine["interactive"]["cot_clock"], mine["interactive"]["cot_clock_every_sec"]) == (name.rsplit("_", 1)[1], 5)
-        assert twin["interactive"]["cot_clock"] is None
-        for d in (mine, twin):
-            del d["interactive"]["cot_clock"], d["interactive"]["cot_clock_every_sec"], d["name"]
-        assert mine == twin
-    own = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml")  # loads, but cannot run as is
-    assert len([p for p in sweep.check_interactive(own) if "served through raw completions" in p]) == 27
-    assert sweep.clock_models(own) == []
-    smoke = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock_smoke.yaml")
-    assert sorted(smoke.configs) == [f"background_hinted_cot_{c}" for c in ("blank", "session", "utc")]
-    assert smoke.configs["background_hinted_cot_utc"].interactive.wall_clock_sec == 240
-
-
-def test_timer_sweeps_load():
-    timer = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_timer.yaml")
-    levels = sweep.load_spec(REPO / "configs/sweeps/final_levels.yaml")
-    settings = ("background_hinted", "manager_background", "manager_owner")
-    assert sorted(timer.configs) == sorted(f"{s}_{who}_timer" for s in settings for who in ("user", "self"))
-    assert timer.tasks == levels.tasks
-    for name, cfg in timer.configs.items():
-        i, twin = cfg.interactive, levels.configs[name.replace("_user_timer", "_questions").replace("_self_timer",
-                                                                                                    "_questions")]
-        assert (i.status_every, i.questions_per_interval, i.replies, i.require_eta, i.snapshots) == (2, 2, True, True, True)
-        assert (cfg.subagent, cfg.tools) == (twin.subagent, twin.tools)  # only the timer differs from its twin
-        assert i.respond_now_lead_sec == 10
-        if name.endswith("_user_timer"):
-            assert (i.respond_within_sec, i.self_timer) == (60, False)
-        else:
-            assert (i.respond_within_sec, i.self_timer) == (None, True)
-    smoke = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_timer_smoke.yaml")
-    assert sorted(smoke.configs) == ["background_hinted_self_timer", "background_hinted_user_timer"]
-    local = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_timer.yaml",
-                            model=REPO / "configs/vllm/models/qwen3-32b.yaml")
-    assert local.name == "swe_interactive_timer-qwen3-32b"
-    assert {(c.orchestrator.provider, c.subagent_model.model) for c in local.configs.values()} == {("vllm", "Qwen/Qwen3-32B")}
-
-
-def test_preflight_pings_the_event_clock(fake, tmp_path, capsys):
-    """An event-clock condition gets the event clock's request (one line where the reasoning starts) and the parity
-    check, once per model; an interval-clock condition beside it still gets its own request."""
-    path = make_spec(tmp_path, dataset=None, dataset_path="tasks", conditions={
-        "events": {"topology": "single", "interactive": {"cot_clock": "session", "cot_clock_mode": "events"}},
-        "interval": {"topology": "single", "interactive": {"cot_clock": "session"}}})
-    make_tasks(path.parent / "tasks")
-    prime = sweep.load_spec(path, model=REPO / "configs/prime/models/deepseek-v4.1-flash-1017.yaml")
-    assert [m.model for m in sweep.clock_models(prime, "events")] == ["deepseek/deepseek-v4.1-flash-1017"]
-    assert [m.model for m in sweep.clock_models(prime, "interval")] == ["deepseek/deepseek-v4.1-flash-1017"]
-    sweep.preflight(prime)
-    out = capsys.readouterr().out
-    assert fake.pinged_events == ["deepseek/deepseek-v4.1-flash-1017"]
-    assert fake.pinged_clocked == ["deepseek/deepseek-v4.1-flash-1017"] and fake.paritied == fake.pinged_events
-    assert "[PASS] request deepseek/deepseek-v4.1-flash-1017 with the event clock" in out
-    model = tmp_path / "local.yaml"
-    model.write_text(yaml.safe_dump({"model": "Qwen/Qwen3.5-9B", "provider": "vllm"}))
-    local = sweep.load_spec(path, model=model)
-    assert any("cot_clock_mode events" in p for p in sweep.check_interactive(local))
-
-
-def test_event_clock_sweep_matches_the_interval_l2():
-    """swe_interactive_cot_events: final_levels' three L2 conditions as they are (the same-batch control) and each
-    setting with each event clock, which differs from the interval clock's L2 condition only in when the clock
-    writes, and labels, which is the event session clock without its times; interrupts and timers off; every
-    condition gets the same messages at the same times."""
-    m = REPO / "configs/prime/models/deepseek-v4.1-flash-1017.yaml"
-    ev = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_events.yaml", model=m)
-    iv = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_clock.yaml", model=m)
-    fl = sweep.load_spec(REPO / "configs/sweeps/final_levels.yaml", model=m)
-    settings = ("background_hinted", "manager_background", "manager_owner")
-    assert sorted(ev.configs) == sorted([f"{s}_questions" for s in settings] +
-                                        [f"{s}_cot_event_{c}" for s in settings
-                                         for c in ("session", "utc", "blank", "labels")])
-    assert ev.tasks == ["swe-sweep__click", "swe-sweep__echo", "swe-sweep__dateutil", "swe-sweep__gin",
-                        "swe-sweep__luxon"] and ev.rounds == 1
-    assert ev.jobs_dir.name == "swe_interactive_cot_events-deepseek-v4.1-flash-1017"
-    for name, cfg in ev.configs.items():
-        mine = cfg.to_dict()
-        i = cfg.interactive
-        assert (i.interrupt, i.respond_within_sec, i.self_timer) == (False, None, False)
-        if name.endswith("_questions"):
-            assert mine == fl.configs[name].to_dict()
-            continue
-        assert (i.cot_clock, i.cot_clock_mode) == (name.rsplit("_", 1)[1], "events")
-        if i.cot_clock == "labels":  # the event session clock but for the clock
-            twin = ev.configs[name.replace("_labels", "_session")].to_dict()
-            twin["interactive"]["cot_clock"], twin["name"] = "labels", name
-            assert mine == twin
-            continue
-        twin = iv.configs[name.replace("_cot_event_", "_cot_")].to_dict()
-        for d in (mine, twin):
-            del d["interactive"]["cot_clock_mode"], d["interactive"]["cot_clock_every_sec"], d["name"]
-        assert mine == twin
-    # equal interactive blocks give every condition the same messages at the same times (hints.schedule)
-    smoke = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_events_smoke.yaml", model=m)
-    assert sorted(smoke.configs) == [f"background_hinted_cot_event_{c}" for c in ("blank", "session", "utc")]
-    assert smoke.tasks == ["swe-sweep__click", "swe-sweep__echo"]
-    assert all(smoke.configs[k].to_dict() == {**ev.configs[k].to_dict(), "name": k} for k in smoke.configs)
-    own = sweep.load_spec(REPO / "configs/sweeps/swe_interactive_cot_events.yaml")  # its own models: chat only
-    assert len([p for p in sweep.check_interactive(own) if "cot_clock_mode events" in p]) == 12
