@@ -158,6 +158,7 @@ def api_keys(monkeypatch):
     monkeypatch.setenv("SAIL_API_KEY", "sk-test")
     monkeypatch.setenv("PRIME_API_KEY", "pit-test")
     monkeypatch.delenv("PRIME_TEAM_ID", raising=False)
+    monkeypatch.delenv(llm.PRIME_402_WAIT_ENV, raising=False)
 
 
 def client(server: Server, sleeps: list | None = None, **kw) -> ChatClient:
@@ -205,6 +206,25 @@ def test_reply_usage_and_timings():
     assert r.tool_calls == [ToolCall("c9", "bash", {"command": "ls"})]
     assert (r.prompt_tokens, r.cached_tokens, r.completion_tokens, r.reasoning_tokens) == (120, 100, 40, 30)
     assert r.t_start <= r.t_first_chunk <= r.t_end and (r.n_attempts, r.backoff_sec, r.stream_repairs) == (1, 0.0, 0)
+
+
+def test_reasoning_end_time():
+    """t_reasoning_end: the first chunk carrying the reply's text or a tool call after reasoning streamed; t_end if the
+    reply ended inside its reasoning; None without reasoning."""
+    events = [chunk({"role": "assistant"}), chunk({"reasoning_content": "hmm "}), chunk({"reasoning_content": "ok"}),
+              chunk({"content": "Done."}), chunk({}, "stop")]
+    pieces = [b"data: " + json.dumps(e).encode() + b"\n\n" for e in events] + [b"data: [DONE]\n\n"]
+    stream = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Pieces(pieces, 0.05))
+    r = client(Server(stream)).complete("s", USER, [BASH])
+    assert r.t_first_chunk < r.t_reasoning_end <= r.t_end
+    assert r.t_reasoning_end - r.t_first_chunk >= 0.05  # the text came two chunks after the first reasoning
+    r = client(Server(sse(chunk({"reasoning_content": "hmm"}), chunk(call(0, args='{"command": "ls"}', call_id="c1")),
+                          chunk({}, "tool_calls")))).complete("s", USER, [BASH])
+    assert r.t_first_chunk <= r.t_reasoning_end <= r.t_end  # a tool call ends the reasoning too
+    r = client(Server(sse(chunk({"content": "Hi."}), chunk({}, "stop")))).complete("s", USER, [BASH])
+    assert r.t_reasoning_end is None
+    r = client(Server(sse(chunk({"reasoning_content": "hmm"}), chunk({}, "length")))).complete("s", USER, [BASH])
+    assert r.t_reasoning_end == r.t_end
 
 
 def test_retryable_failures_then_success():
@@ -320,6 +340,39 @@ def test_error_classification_never_retries(status, message, kind):
     with pytest.raises(kind) as ei:
         client(server).complete("s", USER, [])
     assert type(ei.value) is kind and ei.value.status == status and ei.value.n_attempts == 1 and len(server.requests) == 1
+
+
+def test_prime_402_waits_like_a_429_only_when_opted_in(monkeypatch):
+    """With PRIME_402_WAIT_ENV=1, Prime's 402 for calls in flight past the balance waits for a slot past max_retries,
+    on the chat path and the clock's (cot_clock._Retries), until the budget; other billing answers still fail at
+    once, and without the variable the same 402 is a BillingError at once."""
+    from subagents_bench.cot_clock import _Retries
+
+    funds = error(402, PRIME_FUNDS)
+    monkeypatch.setenv(llm.PRIME_402_WAIT_ENV, "1")
+    r = client(Server(*[funds] * 6, ok("fine")), [], max_retries=2, retry_budget_sec=1e9).complete("s", USER, [])
+    assert r.text == "fine" and r.n_attempts == 7
+    c = client(Server(), [], max_retries=2, retry_budget_sec=1e9)
+    left = [5]
+
+    def segment():
+        if left[0]:
+            left[0] -= 1
+            raise llm._classify(402, PRIME_FUNDS) or llm._Retry(f"HTTP 402: {PRIME_FUNDS}", 402)
+        return "done"
+    retries = _Retries(c, None, time.time())
+    assert retries.run(segment) == "done" and retries.n_attempts == 6
+    with pytest.raises(BillingError):
+        client(Server(error(402, "payment required"), ok())).complete("s", USER, [])
+    clock = [1000.0]
+    monkeypatch.setattr(llm.time, "time", lambda: clock[0])
+    c = client(Server(*[funds] * 20), max_retries=2, retry_budget_sec=50.0)
+    c._sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+    with pytest.raises(ProviderError, match="giving up after 6 attempt"):  # an empty wallet: the budget runs out
+        c.complete("s", USER, [])
+    monkeypatch.delenv(llm.PRIME_402_WAIT_ENV)
+    with pytest.raises(BillingError):
+        client(Server(funds, ok())).complete("s", USER, [])
 
 
 @pytest.mark.parametrize("provider,var", [("sail", "SAIL_API_KEY"), ("prime", "PRIME_API_KEY")])
@@ -453,6 +506,19 @@ def test_vllm_url_from_config_or_env_and_optional_key(monkeypatch):
     assert server.requests[1].headers["authorization"] == "Bearer local-key"
     client(server, provider="vllm", model="m", base_url="http://other:9/v1").complete("sys", USER, [])
     assert str(server.requests[2].url) == "http://other:9/v1/chat/completions"  # the config wins over the env
+
+
+def test_vllm_gets_earlier_reasoning_under_both_keys(monkeypatch):
+    """vLLM 0.16-0.21 read only `reasoning` (and dropped `reasoning_content`); 0.22+ renames reasoning_content on the
+    chat endpoint. A vllm request carries both (as cot_clock's /tokenize request does), the others only one."""
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    history = [Message("user", "hi"), Message("assistant", "", [ToolCall("c1", "bash", {"command": "ls"})], reasoning="R"),
+               Message("tool", tool_results=[ToolResult("c1", "x")])]
+    for provider, keys in (("vllm", {"reasoning", "reasoning_content"}), ("sail", {"reasoning_content"})):
+        server = Server(ok())
+        client(server, provider=provider, model="m").complete("sys", history, [])
+        msg = json.loads(server.requests[0].content)["messages"][2]
+        assert {k for k in msg if k.startswith("reasoning")} == keys and all(msg[k] == "R" for k in keys)
 
 
 def test_prime_and_sail_still_need_their_key(monkeypatch):

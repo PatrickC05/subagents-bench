@@ -101,12 +101,19 @@ class Orchestrator:
     _interrupt: Callable[[CallCancel], bool | str] | None = None
     last_interrupted = False  # the last step's call was interrupted
     last_interrupt_cause: str | None = None  # and by what (message | timer)
+    # The clock in the reasoning (InteractiveOrchestrator, interactive.cot_clock): None, or a cot_clock.CotClock
+    cot_clock: Any = None
 
     def _on_interrupted(self, e: CallInterrupted, call_id: str | None, step: int) -> None:
         """An interrupted call's partial reply is dropped (interactive timers keep it)."""
 
     def _note(self, step: int) -> str:
         return step_note(step, self.cfg.budget.orchestrator_steps, self.dispatches_left if self.subagents else None)
+
+    def _call_clock(self) -> Any:
+        """The clock for this step's call (None: no clock). The interactive event clock adds the events since the
+        orchestrator's previous call (InteractiveOrchestrator._call_clock)."""
+        return self.cot_clock
 
     def _step(self, step: int) -> str | None:
         """One step -> an exit reason, or None to go on. Its step record is written in any case."""
@@ -118,7 +125,7 @@ class Orchestrator:
         try:
             try:
                 r, call_id = self.rec.llm(self.who, self.rt.orch_client, self.system, self.messages, self.specs, step,
-                                          self._interrupt)
+                                          self._interrupt, self._call_clock())
             except CallInterrupted as e:  # the next step delivers what interrupted it
                 interrupted, call_id = True, getattr(e, "call_id", None)
                 self.last_interrupt_cause = getattr(getattr(e, "cancel", None), "cause", None)

@@ -67,6 +67,7 @@ def test_llm_records_success_failure_and_fails_fast(tmp_path):
     ok, failed = records(rec.dir)["calls"]
     assert (ok["call_id"], ok["prompt_tokens"], ok["cached_tokens"], ok["completion_tokens"], ok["error"]) == (call_id, 7, 3, 2, None)
     assert ok["t_start"] <= ok["t_first_chunk"] <= ok["t_end"] and ok["finish_reason"] == "stop"
+    assert "t_reasoning_end" in ok
     assert (failed["n_attempts"], failed["backoff_sec"], failed["error"]) == (5, 9.5, "ProviderError: down")
     assert rec.stop_event.is_set() and isinstance(rec.failure, ProviderError)
     ep = rec.finalize("provider_error")

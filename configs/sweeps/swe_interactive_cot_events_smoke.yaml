@@ -1,0 +1,19 @@
+# A smoke of swe_interactive_cot_events.yaml before its batch: background_hinted with each event clock, full 30-minute
+# L2 sessions on click and echo (3 jobs, 6 sessions). It checks that the lines reach the reasoning where it starts
+# (calls.jsonl n_event_lines and cot_events, the transcript's reasoning), that the model still reasons after them
+# (the share of calls with no reasoning tokens, against blank), and that it neither copies them (n_model_stamps) nor
+# shows them to the user (replies). Run it with the same --model as the batch.
+extends: configs/sweeps/swe_interactive_cot_events.yaml
+inherit_conditions: false
+name: swe_interactive_cot_events_smoke
+tasks: [swe-sweep__click, swe-sweep__echo]
+conditions:
+  background_hinted_cot_event_session:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: {status_every: 2, questions_per_interval: 2, cot_clock: session, cot_clock_mode: events}
+  background_hinted_cot_event_utc:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: {status_every: 2, questions_per_interval: 2, cot_clock: utc, cot_clock_mode: events}
+  background_hinted_cot_event_blank:
+    subagent: {strategy: parallel, scope: hard, spawn_mode: background, delegation_hint: true}
+    interactive: {status_every: 2, questions_per_interval: 2, cot_clock: blank, cot_clock_mode: events}

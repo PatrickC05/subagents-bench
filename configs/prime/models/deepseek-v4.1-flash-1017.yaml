@@ -13,3 +13,7 @@ reasoning_effort: high           # every model at high reasoning (issue #23); wi
 price_in: 0.3
 price_cache_read: 0.006
 price_out: 1.2
+# Its prompt format, for the clock in the reasoning (interactive.cot_clock; docs/DESIGN.md): the clock renders
+# the conversation itself and decodes through Prime's raw /completions. The chat path ignores it, so the
+# clocked conditions and their twins run with this same file.
+chat_format: deepseek-v4.1
