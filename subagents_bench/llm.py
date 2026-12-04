@@ -1,5 +1,5 @@
-"""Chat-completions client for Prime Inference and Sail (OpenAI-compatible, streamed SSE) and the
-message types."""
+"""Chat-completions client for Prime Inference, Sail and a local vLLM server (OpenAI-compatible,
+streamed SSE) and the message types."""
 
 from __future__ import annotations
 
@@ -17,14 +17,22 @@ import httpx
 from .config import ModelConfig
 
 # provider -> (chat-completions URL, API key variable). Prime Inference's optional PRIME_TEAM_ID bills a
-# team (X-Prime-Team-ID) instead of the key owner's account.
+# team (X-Prime-Team-ID) instead of the key owner's account. vllm is a local `vllm serve`: its URL is the
+# model config's base_url, else $VLLM_BASE_URL, else localhost:8000, and its key (--api-key) is optional.
 PROVIDERS = {
     "prime": ("https://api.pinference.ai/api/v1/chat/completions", "PRIME_API_KEY"),
     "sail": ("https://api.sailresearch.com/v1/chat/completions", "SAIL_API_KEY"),
+    "vllm": ("http://localhost:8000/v1/chat/completions", "VLLM_API_KEY"),
 }
+OPTIONAL_KEY = frozenset({"vllm"})  # providers that work without an API key
 RETRYABLE_STATUS = frozenset({408, 409, 425, 429})
 BACKOFF_BASE_SEC = 2.0
 BACKOFF_MAX_SEC = 15.0
+# Prime answers 402 "Insufficient balance (including overdraft)" not only for an empty wallet but also when the calls
+# already running, each counted at its max_tokens (about $153 per 1M tokens, measured 2026-12-02), would pass the
+# balance: a concurrency limit under a billing name. With $SB_PRIME_402_WAIT=1 that 402 waits for a free slot like a
+# 429 (until retry_budget_sec, past max_retries), so an empty wallet fails only once the budget is spent. Off by default.
+PRIME_402_WAIT_ENV = "SB_PRIME_402_WAIT"
 _BILLING_WORDS = ("balance", "billing", "credit", "payment", "insufficient_funds")
 _BILLING_WORDS_429 = ("insufficient_quota", "insufficient_funds", "billing")
 # Matched after "_" -> " " (so "context_length_exceeded" counts); vLLM says "maximum model length".
@@ -78,12 +86,34 @@ class LLMResponse:
     reasoning_tokens: int | None = None
     t_start: float = 0.0
     t_first_chunk: float | None = None  # first chunk carrying content, reasoning or a tool call
+    # when the reasoning ended: the first chunk carrying the reply's text or a tool call after reasoning streamed
+    # (the clock in the reasoning: the end of reasoning tag); t_end if the reply ended inside its reasoning, None
+    # without reasoning
+    t_reasoning_end: float | None = None
     t_end: float = 0.0
     n_attempts: int = 1
     backoff_sec: float = 0.0
     stream_repairs: int = 0
     one_call_retry: bool = False  # answered by a retry that asked for exactly one tool call (ONE_CALL_NOTE)
     n_chunks: int = 0  # stream chunks carrying content, reasoning or a tool call (Sail: about 16 tokens each)
+    # The clock in the reasoning (cot_clock.py; 0 otherwise): the segments the reply was decoded in, the stamps
+    # written into its reasoning, the prompt tokens of every segment, the time from stopping a segment to the
+    # next one's first token, and the tokens streamed past a stamp's point in a merged chunk (not in the reply).
+    # tokens_estimated: some counts are estimates (docs/DATA.md).
+    n_segments: int = 0
+    n_stamps: int = 0
+    segment_prompt_tokens: int = 0
+    stamp_pause_sec: float = 0.0
+    tokens_estimated: bool = False
+    n_dropped_tokens: int = 0
+    reasoning_after_cuts: list[int] = field(default_factory=list)  # reasoning tokens after each stop (docs/DATA.md)
+    n_model_stamps: int = 0  # stamp-like lines the model wrote itself
+    stamp_times: list[float] = field(default_factory=list)  # when the harness wrote each stamp (unix time)
+    # The event clock (cot_clock_mode events): the lines written where the reasoning started (0 for blank), and the
+    # events the call took ([{t, event}], blank's too); None: not an event-clock call.
+    n_event_lines: int = 0
+    cot_events: list[dict[str, Any]] | None = None
+    n_model_event_lines: int = 0  # lines of the model's own reasoning that read as event lines (event clock only)
 
 
 class LLMError(Exception):
@@ -116,11 +146,13 @@ class CallInterrupted(Exception):
 class CallCancel:
     """Lets another thread abort one streaming call: :meth:`cancel` makes the call stop reading at
     its next SSE line, close the HTTP stream and raise :class:`CallInterrupted` (also from a retry's
-    backoff). ``acc`` is the attempt's partial reply, read by the recorder for the aborted call."""
+    backoff). ``acc`` is the attempt's partial reply, read by the recorder for the aborted call;
+    ``cause`` is what stopped it (``message`` or ``timer``: docs/DESIGN.md, *Response timers*)."""
 
     def __init__(self) -> None:
         self.t_start = time.time()
         self.acc: _Accumulator | None = None
+        self.cause: str | None = None
         self.n_attempts = 0
         self.backoff_sec = 0.0
         self.t_first: float | None = None
@@ -140,6 +172,16 @@ class CallCancel:
         """The reply has started a tool call (its reasoning is over)."""
         acc = self.acc
         return acc is not None and any(s.name or s.args for s in list(acc.slots.values()))
+
+    def streamed(self) -> tuple[str, str]:
+        """(reasoning, text) the aborted attempt streamed. Reasoning that came only as reasoning_details
+        (Prime's gateway models) is their text or summary."""
+        acc = self.acc
+        if acc is None:
+            return "", ""
+        reasoning = "".join(list(acc.reasoning)) or "".join(
+            d.get("text") or d.get("summary") or "" for d in list(acc.details.values()))
+        return reasoning, "".join(list(acc.text))
 
     def partial(self) -> dict[str, Any]:
         """What the aborted attempt streamed: data chunks (Sail: about 16 tokens each), characters, usage."""
@@ -161,9 +203,10 @@ class _Retry(Exception):
     def throttled(self) -> bool:
         """The provider is busy, not failing: HTTP 429 (billing 429s never get here) or 503, or the same
         code in a stream error (Prime: "Too many concurrent requests for this model", "Service
-        temporarily unavailable")."""
+        temporarily unavailable"); or Prime's 402 for calls in flight past the balance, which only gets
+        here with PRIME_402_WAIT_ENV set."""
         text = str(self).lower()
-        return self.status in (429, 503) or "'code': 503" in text or "'code': 429" in text or \
+        return self.status in (402, 429, 503) or "'code': 503" in text or "'code': 429" in text or \
             "too many concurrent requests" in text
 
 
@@ -177,10 +220,18 @@ ONE_CALL_NOTE = ("\n\n[Note: your previous reply to this request could not be de
                  "one tool call. Reply with exactly one tool call.]")
 
 
+def chat_url(cfg: ModelConfig) -> str:
+    """The chat-completions URL of ``cfg``'s provider (vllm: from base_url or $VLLM_BASE_URL)."""
+    base = (cfg.base_url or os.environ.get("VLLM_BASE_URL")) if cfg.provider == "vllm" else None
+    return f"{base.rstrip('/')}/chat/completions" if base else PROVIDERS[cfg.provider][0]
+
+
 def _classify(status: int, text: str) -> LLMError | None:
     """The error to raise for a non-2xx answer, or None to retry it."""
     low = text.lower()
     msg = f"HTTP {status}: {text[:500]}"
+    if status == 402 and "insufficient balance" in low and os.environ.get(PRIME_402_WAIT_ENV) == "1":
+        return None  # waits like a 429 (PRIME_402_WAIT_ENV)
     if status == 402 or (status == 429 and any(w in low for w in _BILLING_WORDS_429)) or (
         400 <= status < 500 and status != 429 and any(w in low for w in _BILLING_WORDS)
     ):
@@ -237,12 +288,14 @@ class _Accumulator:
         self.stream_repairs = 0
         self.n_chunks = 0  # chunks carrying content, reasoning or a tool call
         self.n_reasoning_chunks = 0
+        self.answering = False  # the last chunk carried text or a tool call
+        self.t_reasoning_end: float | None = None  # set by the stream loop (ChatClient._attempt)
 
     def feed(self, chunk: dict[str, Any]) -> bool:
         """Merge one SSE chunk; True if it carried content, reasoning or tool-call deltas."""
         if isinstance(chunk.get("usage"), dict):
             self.usage = chunk["usage"]
-        carried = thinking = False
+        carried = thinking = answering = False
         for choice in chunk.get("choices") or []:
             if choice.get("index", 0) != 0:
                 continue
@@ -256,15 +309,16 @@ class _Accumulator:
                 carried = thinking = True
             if delta.get("content"):
                 self.text.append(delta["content"])
-                carried = True
+                carried = answering = True
             for pos, tc in enumerate(delta.get("tool_calls") or []):
                 self._tool_delta(tc, pos)
-                carried = True
+                carried = answering = True
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
         if carried:
             self.n_chunks += 1
             self.n_reasoning_chunks += thinking
+        self.answering = answering
         return carried
 
     def _details(self, items: list[Any]) -> None:
@@ -334,6 +388,15 @@ def _wire(m: Message) -> list[dict[str, Any]]:
     return [msg]
 
 
+def vllm_message(w: dict[str, Any]) -> dict[str, Any]:
+    """A wire message for a vLLM server: earlier reasoning also under ``reasoning``. vLLM 0.13-0.15 read either key,
+    0.16-0.21 only ``reasoning`` (so ``reasoning_content`` alone was dropped from the prompt), and from 0.22 the
+    chat endpoint renames ``reasoning_content`` but /tokenize does not; both keys render once on every version."""
+    if w.get("reasoning_content") and "reasoning" not in w:
+        return {**w, "reasoning": w["reasoning_content"]}
+    return w
+
+
 def _cached(content: Any) -> Any:
     """Text as one content part carrying a prompt-cache breakpoint (an empty text cannot carry one)."""
     if not isinstance(content, str) or not content:
@@ -354,7 +417,7 @@ class ChatClient:
         rng: random.Random | None = None,
     ):
         self.cfg = cfg
-        self._url, self._key_var = PROVIDERS[cfg.provider]
+        self._url, self._key_var = chat_url(cfg), PROVIDERS[cfg.provider][1]
         self._http = httpx.Client(timeout=httpx.Timeout(cfg.request_timeout_sec), transport=transport)
         self._sleep = sleep
         self._rng = rng or random.Random()
@@ -367,6 +430,8 @@ class ChatClient:
         prompt-cache breakpoint: Anthropic's models on Prime cache nothing without them, and each call
         reads the prefix the previous call's breakpoint wrote."""
         wire = [w for m in messages for w in _wire(m)]
+        if self.cfg.provider == "vllm":
+            wire = [vllm_message(w) for w in wire]
         system_msg: dict[str, Any] = {"role": "system", "content": system}
         if self.cfg.cache_control:
             system_msg["content"] = _cached(system)
@@ -425,6 +490,8 @@ class ChatClient:
                         carried = acc.feed(chunk)
                     if carried:
                         t_first, last = t_first or now, now
+                        if acc.answering and acc.n_reasoning_chunks and acc.t_reasoning_end is None:
+                            acc.t_reasoning_end = now
                         if cancel is not None:
                             cancel.t_first = cancel.t_first or now
                     elif now - last > self.cfg.request_timeout_sec:
@@ -439,19 +506,30 @@ class ChatClient:
             raise _Retry("stream ended without finish_reason or [DONE]", 200)
         return acc, t_first
 
-    def complete(self, system: str, messages: list[Message], tools: list[ToolSpec],
-                 cancel: CallCancel | None = None) -> LLMResponse:
-        """One call with retries (full-jitter backoff; no retry starts past ``retry_budget_sec``; at most
-        ``max_retries`` failed attempts that are not throttling).
-        ``cancel`` (interactive interrupts) aborts it: CallInterrupted, never retried."""
+    def headers(self) -> dict[str, str]:
+        """The request headers: the API key (optional for vllm) and the provider's own headers."""
         key = os.environ.get(self._key_var)
-        if not key:
+        if not key and self.cfg.provider not in OPTIONAL_KEY:
             raise ProviderError(f"{self._key_var} is not set", n_attempts=0)
-        headers = {"Authorization": f"Bearer {key}"}
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         if self.cfg.provider == "sail":
             headers["X-Sail-Completion-Window"] = self.cfg.completion_window or "balanced"
         elif os.environ.get("PRIME_TEAM_ID"):
             headers["X-Prime-Team-ID"] = os.environ["PRIME_TEAM_ID"]
+        return headers
+
+    def complete(self, system: str, messages: list[Message], tools: list[ToolSpec],
+                 cancel: CallCancel | None = None, clock: Any = None) -> LLMResponse:
+        """One call with retries (full-jitter backoff; no retry starts past ``retry_budget_sec``; at most
+        ``max_retries`` failed attempts that are not throttling).
+        ``cancel`` (interactive interrupts) aborts it: CallInterrupted, never retried. With ``clock`` (a
+        :class:`~subagents_bench.cot_clock.CotClock`; a vllm model, or a prime one with a ``chat_format``) the reply
+        is decoded in segments with the
+        time written into its reasoning (:func:`subagents_bench.cot_clock.complete`)."""
+        if clock is not None:
+            from .cot_clock import complete as complete_clocked  # cot_clock imports this module
+            return complete_clocked(self, system, messages, tools, clock, cancel)
+        headers = self.headers()
         body = self._body(system, messages, tools)
         t_start = time.time()
         attempts, failures, backoff, one_call = 0, 0, 0.0, False
@@ -492,6 +570,7 @@ class ChatClient:
                 raise
         usage = acc.usage
         calls = acc.tool_calls()
+        t_end = time.time()
         return LLMResponse(
             text="".join(acc.text),
             tool_calls=calls,
@@ -504,7 +583,8 @@ class ChatClient:
             reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
             t_start=t_start,
             t_first_chunk=t_first,
-            t_end=time.time(),
+            t_reasoning_end=acc.t_reasoning_end or (t_end if acc.n_reasoning_chunks else None),
+            t_end=t_end,
             n_attempts=attempts,
             backoff_sec=backoff,
             stream_repairs=acc.stream_repairs,

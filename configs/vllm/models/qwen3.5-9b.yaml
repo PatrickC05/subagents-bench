@@ -1,0 +1,18 @@
+# Qwen3.5-9B on a local vLLM server, for `--model` (README, *Response timers*). One GPU is enough: 19 GB
+# of weights, and only 8 of its 32 layers keep a KV cache (hybrid attention), about 32 KB per token.
+# The server needs tool calling and the reasoning parser, from the model card's vLLM section:
+#   vllm serve Qwen/Qwen3.5-9B --max-model-len 262144 --reasoning-parser qwen3 \
+#     --enable-auto-tool-choice --tool-call-parser qwen3_coder --language-model-only \
+#     --override-generation-config '{"top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0}'
+# Sampling is the card's "Thinking mode for precise coding tasks": temperature 0.6 here, and top_p 0.95,
+# top_k 20, min_p 0, presence_penalty 0 as the server's defaults (the repo has no generation_config.json,
+# and a request from the bench sets only temperature). The server is the model config's base_url, else
+# $VLLM_BASE_URL, else http://localhost:8000/v1; VLLM_API_KEY only if the server has --api-key.
+model: Qwen/Qwen3.5-9B
+provider: vllm
+temperature: 0.6
+max_output_tokens: 32768         # the card's recommended output length for most queries
+request_timeout_sec: 900
+retry_budget_sec: 1200
+# no reasoning_effort: Prime's `reasoning` field; Qwen3.5 thinks by default
+# no prices: a local model costs nothing per token (analysis reports its cost as NaN)
