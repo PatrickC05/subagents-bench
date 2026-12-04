@@ -28,6 +28,11 @@ OPTIONAL_KEY = frozenset({"vllm"})  # providers that work without an API key
 RETRYABLE_STATUS = frozenset({408, 409, 425, 429})
 BACKOFF_BASE_SEC = 2.0
 BACKOFF_MAX_SEC = 15.0
+# Prime answers 402 "Insufficient balance (including overdraft)" not only for an empty wallet but also when the calls
+# already running, each counted at its max_tokens (about $153 per 1M tokens, measured 2026-12-02), would pass the
+# balance: a concurrency limit under a billing name. With $SB_PRIME_402_WAIT=1 that 402 waits for a free slot like a
+# 429 (until retry_budget_sec, past max_retries), so an empty wallet fails only once the budget is spent. Off by default.
+PRIME_402_WAIT_ENV = "SB_PRIME_402_WAIT"
 _BILLING_WORDS = ("balance", "billing", "credit", "payment", "insufficient_funds")
 _BILLING_WORDS_429 = ("insufficient_quota", "insufficient_funds", "billing")
 # Matched after "_" -> " " (so "context_length_exceeded" counts); vLLM says "maximum model length".
@@ -104,6 +109,11 @@ class LLMResponse:
     reasoning_after_cuts: list[int] = field(default_factory=list)  # reasoning tokens after each stop (docs/DATA.md)
     n_model_stamps: int = 0  # stamp-like lines the model wrote itself
     stamp_times: list[float] = field(default_factory=list)  # when the harness wrote each stamp (unix time)
+    # The event clock (cot_clock_mode events): the lines written where the reasoning started (0 for blank), and the
+    # events the call took ([{t, event}], blank's too); None: not an event-clock call.
+    n_event_lines: int = 0
+    cot_events: list[dict[str, Any]] | None = None
+    n_model_event_lines: int = 0  # lines of the model's own reasoning that read as event lines (event clock only)
 
 
 class LLMError(Exception):
@@ -193,9 +203,10 @@ class _Retry(Exception):
     def throttled(self) -> bool:
         """The provider is busy, not failing: HTTP 429 (billing 429s never get here) or 503, or the same
         code in a stream error (Prime: "Too many concurrent requests for this model", "Service
-        temporarily unavailable")."""
+        temporarily unavailable"); or Prime's 402 for calls in flight past the balance, which only gets
+        here with PRIME_402_WAIT_ENV set."""
         text = str(self).lower()
-        return self.status in (429, 503) or "'code': 503" in text or "'code': 429" in text or \
+        return self.status in (402, 429, 503) or "'code': 503" in text or "'code': 429" in text or \
             "too many concurrent requests" in text
 
 
@@ -219,6 +230,8 @@ def _classify(status: int, text: str) -> LLMError | None:
     """The error to raise for a non-2xx answer, or None to retry it."""
     low = text.lower()
     msg = f"HTTP {status}: {text[:500]}"
+    if status == 402 and "insufficient balance" in low and os.environ.get(PRIME_402_WAIT_ENV) == "1":
+        return None  # waits like a 429 (PRIME_402_WAIT_ENV)
     if status == 402 or (status == 429 and any(w in low for w in _BILLING_WORDS_429)) or (
         400 <= status < 500 and status != 429 and any(w in low for w in _BILLING_WORDS)
     ):

@@ -245,7 +245,9 @@ class EpisodeRecorder:
             **({"n_segments": r.n_segments, "n_stamps": r.n_stamps, "segment_prompt_tokens": r.segment_prompt_tokens,
                 "stamp_pause_sec": r.stamp_pause_sec, "n_dropped_tokens": r.n_dropped_tokens,
                 "reasoning_after_cuts": r.reasoning_after_cuts, "n_model_stamps": r.n_model_stamps,
-                "stamp_times": r.stamp_times}
+                "stamp_times": r.stamp_times,
+                **({"n_event_lines": r.n_event_lines, "cot_events": r.cot_events,
+                    "n_model_event_lines": r.n_model_event_lines} if r.cot_events is not None else {})}
                if r.n_segments else {}),
         })
         if r.prompt_tokens and cancel is not None:
@@ -367,7 +369,8 @@ class EpisodeRecorder:
                                     n_timers_delivered=sum(1 for t in self.records["timers"]
                                                            if t["outcome"] == "delivered"),
                                     n_timer_interrupts=sum(1 for c in calls if c.get("interrupt_cause") == "timer"),
-                                    n_cot_stamps=sum(c.get("n_stamps") or 0 for c in calls))
+                                    n_cot_stamps=sum(c.get("n_stamps") or 0 for c in calls),
+                                    n_cot_event_lines=sum(c.get("n_event_lines") or 0 for c in calls))
             self._write_episode()
             return self.episode
 

@@ -8,7 +8,10 @@ calls, so:
 - ``reply_sec``: a question: until its first reply (the answer). A bug: until the agent first
   acknowledged it, the first orchestrator turn after the bug reached it whose text, reasoning or
   tool calls name it (``#N``, request/bug N, or one of its tests), or a reply to it if that came
-  first; ``user_reply_sec`` is until the first reply the user saw;
+  first; ``user_reply_sec`` is until the first reply the user saw. The event clock's lines
+  (``[4:00 elapsed] message #2 received``, ``interactive.cot_clock_mode: events``) open a turn's
+  reasoning and name messages by ``#N`` themselves, so each turn's first ``n_event_lines`` lines
+  of reasoning (its calls.jsonl row, by ``call_id``) are left out of that search;
 - a question's ``correct``: the judge's verdict on that first reply against the reference answer
   (``subagents-bench grade-answers`` writes ``agent/answers.json``; None until it ran and for a
   question never answered: the table reports accuracy over answered and over asked questions);
@@ -35,7 +38,25 @@ calls, so:
   (started after the bug was sent and before the change was delivered, their instruction naming its
   files or tests, still running), ``n_working``, ``working_end_sec`` (until the last of them ended),
   ``working_stopped`` (one ended ``stopped``) and ``stop_sec`` (until ``stop_subagents`` first asked
-  one of them to stop); a bug row's ``changed_by`` is the id of the change that took it back.
+  one of them to stop); a bug row's ``changed_by`` is the id of the change that took it back;
+- thinking before answering (questions, status checks and bugs), over the window from the
+  message's delivery (``t_delivered``) to its first reply (a question or bug: the first reply to
+  it, by the ``reply`` tool or as text; a status check: the first reply of any kind after its
+  delivery), and the orchestrator calls in it (not failed or interrupted, started at or after the
+  delivery and ended by the reply, 0.01 s slack each; the call that sends the reply always is, and
+  a call started before the delivery could not see the message). A call thinks from its first
+  chunk to the end of its reasoning (``t_reasoning_end - t_first_chunk``; 0 without reasoning).
+  ``think_answered``: the message was delivered and replied to; ``think_sec``: the calls' summed
+  thinking; ``think_net_sec``: the same, each call less its interval-clock stamp pauses
+  (``stamp_pause_sec``, all inside the reasoning; 0 for the event clock and without a clock);
+  ``answer_think_sec``: the thinking of the call of the step that sent the reply (the reply's
+  ``step`` in steps.jsonl, by ``call_id``; None if that call is not in the window);
+  ``think_first_call_sec``: the first call's; ``think_n_calls``, ``think_n_reasoned`` (with
+  reasoning), ``think_reasoning_tokens`` (comparable only among conditions on the same decoding
+  path: the raw completions of the clocks or the chat endpoint) and ``think_event_lines`` (event-
+  clock lines written into them). Every ``think_*`` is None for a message not delivered or never
+  replied to, when no call is in the window (no calls records), and when a call in it was recorded
+  before ``t_reasoning_end`` existed (2cc5806): those are unknown, not 0.
 
 A message that lists several bugs (``interactive.bundle``) has a row per bug, with the message's
 ``msg_id`` and ``msg_index`` and the bug's ``item`` (1, 2, ...) and ``subtask_id``: a bug's replies
@@ -66,19 +87,32 @@ def _answers(t: Trial) -> dict[str, dict]:
 
 
 CHANGES = ("cancel", "undo")  # interactive.change_of_plan
+THINK_COLUMNS = ("think_sec", "think_net_sec", "answer_think_sec", "think_first_call_sec", "think_n_calls",
+                 "think_n_reasoned", "think_reasoning_tokens", "think_event_lines")
+WINDOW_SLACK_SEC = 0.01  # a thinking window's calls start this much before the delivery or end after the reply at most
+
+
+def _model_reasoning(reasoning: str | None, n_event_lines: int) -> str | None:
+    """A turn's reasoning without the ``n_event_lines`` event-clock lines the harness wrote at its start."""
+    return "\n".join(reasoning.split("\n")[n_event_lines:]) if reasoning and n_event_lines else reasoning
 
 
 def _acks(t: Trial, bugs: list[dict]) -> dict[tuple[int, Any], float]:
     """(msg_id, item) -> time of the first orchestrator turn after the bug's delivery that names its
-    message or one of its tests (a change of plan: by its own id only, not by its bug's tests)."""
+    message or one of its tests (a change of plan: by its own id only, not by its bug's tests). The
+    event clock's lines name messages by ``#N`` (``message #7 received``): a turn's reasoning is
+    searched without its first ``n_event_lines`` lines (its call's, by ``call_id``), or the line
+    announcing bug #7 would count as acknowledging it."""
     path = t.dir / "agent" / "transcript.jsonl"
     if not bugs or not path.is_file():
         return {}
+    lines = {c.get("call_id"): c.get("n_event_lines") or 0 for c in t.records.get("calls", [])}
     turns = []
     for line in path.read_text().splitlines():
         x = json.loads(line)
         if x.get("agent_id") == "orchestrator" and x.get("msg_role") == "assistant":
-            turns.append((x["t"], json.dumps([x.get("content"), x.get("reasoning"), x.get("tool_calls")])))
+            reasoning = _model_reasoning(x.get("reasoning"), lines.get(x.get("call_id"), 0))
+            turns.append((x["t"], json.dumps([x.get("content"), reasoning, x.get("tool_calls")])))
     out = {}
     for m in bugs:
         n = m["msg_id"]
@@ -88,6 +122,44 @@ def _acks(t: Trial, bugs: list[dict]) -> dict[tuple[int, Any], float]:
                                       and tt > m["t_delivered"] and (pat.search(blob) or any(x in blob for x in tests))),
                                      None)
     return out
+
+
+def call_think_sec(c: dict) -> float | None:
+    """A call's thinking: ``t_reasoning_end - t_first_chunk``, 0.0 without reasoning (``t_reasoning_end`` None); None
+    for a record written before ``t_reasoning_end`` existed (no such key: unknown, not 0)."""
+    if "t_reasoning_end" not in c:
+        return None
+    end, first = c["t_reasoning_end"], c.get("t_first_chunk")
+    return end - first if end is not None and first is not None else 0.0
+
+
+def _thinking(records: dict[str, list[dict]], t_from: float, t_to: float, answer_step: int | None) -> dict[str, Any]:
+    """The ``THINK_COLUMNS`` (module doc) of the orchestrator calls from ``t_from`` (a delivery) to ``t_to`` (its
+    reply), ``answer_step`` the reply's step; all None without a call in the window or with one recorded before
+    ``t_reasoning_end`` existed."""
+    calls = sorted((c for c in records.get("calls", []) if c.get("role") == "orchestrator" and c.get("error") is None
+                    and c["t_start"] >= t_from - WINDOW_SLACK_SEC and c["t_end"] <= t_to + WINDOW_SLACK_SEC),
+                   key=lambda c: c["t_start"])
+    think = [call_think_sec(c) for c in calls]
+    if not calls or any(x is None for x in think):
+        return dict.fromkeys(THINK_COLUMNS)
+    step_call = {s.get("step"): s.get("call_id") for s in records.get("steps", [])}
+    answer_call = step_call.get(answer_step) if answer_step is not None else None
+    return {"think_sec": sum(think),
+            "think_net_sec": sum(max(0.0, x - (c.get("stamp_pause_sec") or 0.0)) for c, x in zip(calls, think)),
+            "answer_think_sec": next((x for c, x in zip(calls, think)
+                                      if answer_call is not None and c.get("call_id") == answer_call), None),
+            "think_first_call_sec": think[0], "think_n_calls": len(calls),
+            "think_n_reasoned": sum(c["t_reasoning_end"] is not None for c in calls),
+            "think_reasoning_tokens": sum(c.get("reasoning_tokens") or 0 for c in calls),
+            "think_event_lines": sum(c.get("n_event_lines") or 0 for c in calls)}
+
+
+def _think_columns(r: dict[str, list[dict]], m: dict, reply: dict | None) -> dict[str, Any]:
+    """``think_answered`` and the ``THINK_COLUMNS`` of message ``m`` answered by ``reply`` (None: never)."""
+    if reply is None or m["t_delivered"] is None:
+        return {"think_answered": False, **dict.fromkeys(THINK_COLUMNS)}
+    return {"think_answered": True, **_thinking(r, m["t_delivered"], reply["t"], reply.get("step"))}
 
 
 def request_rows(t: Trial, keys: dict[str, Any], valid: bool) -> list[dict[str, Any]]:
@@ -135,8 +207,10 @@ def request_rows(t: Trial, keys: dict[str, Any], valid: bool) -> list[dict[str, 
         if kind == "status":
             after = [x for x in replies if m["t_delivered"] is not None and x["t"] >= m["t_delivered"]]
             row["reply_sec"] = after[0]["t"] - t0 if after else None
+            row.update(_think_columns(r, m, after[0] if after else None))
         elif kind == "question":
             row["reply_sec"] = mine[0]["t"] - t0 if mine else None
+            row.update(_think_columns(r, m, mine[0] if mine else None))
         if kind in CHANGES:
             row.update(_change_columns(t, m, inbox, verdicts, visible_ok, done_at))
         if kind == "question":
@@ -174,6 +248,7 @@ def request_rows(t: Trial, keys: dict[str, Any], valid: bool) -> list[dict[str, 
                     mine_done = done if done is not None else math.inf
                     row["urgent_first"] = float(np.mean([mine_done < (done_at.get(bug_key(o)) or math.inf)
                                                          for o in earlier]))
+            row.update(_think_columns(r, m, mine[0] if mine else None))
         rows.append(row)
     return rows
 

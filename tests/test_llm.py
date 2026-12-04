@@ -158,6 +158,7 @@ def api_keys(monkeypatch):
     monkeypatch.setenv("SAIL_API_KEY", "sk-test")
     monkeypatch.setenv("PRIME_API_KEY", "pit-test")
     monkeypatch.delenv("PRIME_TEAM_ID", raising=False)
+    monkeypatch.delenv(llm.PRIME_402_WAIT_ENV, raising=False)
 
 
 def client(server: Server, sleeps: list | None = None, **kw) -> ChatClient:
@@ -339,6 +340,39 @@ def test_error_classification_never_retries(status, message, kind):
     with pytest.raises(kind) as ei:
         client(server).complete("s", USER, [])
     assert type(ei.value) is kind and ei.value.status == status and ei.value.n_attempts == 1 and len(server.requests) == 1
+
+
+def test_prime_402_waits_like_a_429_only_when_opted_in(monkeypatch):
+    """With PRIME_402_WAIT_ENV=1, Prime's 402 for calls in flight past the balance waits for a slot past max_retries,
+    on the chat path and the clock's (cot_clock._Retries), until the budget; other billing answers still fail at
+    once, and without the variable the same 402 is a BillingError at once."""
+    from subagents_bench.cot_clock import _Retries
+
+    funds = error(402, PRIME_FUNDS)
+    monkeypatch.setenv(llm.PRIME_402_WAIT_ENV, "1")
+    r = client(Server(*[funds] * 6, ok("fine")), [], max_retries=2, retry_budget_sec=1e9).complete("s", USER, [])
+    assert r.text == "fine" and r.n_attempts == 7
+    c = client(Server(), [], max_retries=2, retry_budget_sec=1e9)
+    left = [5]
+
+    def segment():
+        if left[0]:
+            left[0] -= 1
+            raise llm._classify(402, PRIME_FUNDS) or llm._Retry(f"HTTP 402: {PRIME_FUNDS}", 402)
+        return "done"
+    retries = _Retries(c, None, time.time())
+    assert retries.run(segment) == "done" and retries.n_attempts == 6
+    with pytest.raises(BillingError):
+        client(Server(error(402, "payment required"), ok())).complete("s", USER, [])
+    clock = [1000.0]
+    monkeypatch.setattr(llm.time, "time", lambda: clock[0])
+    c = client(Server(*[funds] * 20), max_retries=2, retry_budget_sec=50.0)
+    c._sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+    with pytest.raises(ProviderError, match="giving up after 6 attempt"):  # an empty wallet: the budget runs out
+        c.complete("s", USER, [])
+    monkeypatch.delenv(llm.PRIME_402_WAIT_ENV)
+    with pytest.raises(BillingError):
+        client(Server(funds, ok())).complete("s", USER, [])
 
 
 @pytest.mark.parametrize("provider,var", [("sail", "SAIL_API_KEY"), ("prime", "PRIME_API_KEY")])

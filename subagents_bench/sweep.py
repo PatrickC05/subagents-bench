@@ -18,6 +18,7 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -553,24 +554,29 @@ def sweep_models(spec: Spec) -> list[ModelConfig]:
     return list(out.values())
 
 
-def clock_models(spec: Spec) -> list[ModelConfig]:
+def clock_models(spec: Spec, mode: str | None = None) -> list[ModelConfig]:
     """The orchestrators of the conditions with the clock in the reasoning (``interactive.cot_clock``) that can run
-    it: vllm, or prime with a ``chat_format``."""
+    it: vllm, or prime with a ``chat_format``. ``mode``: only the conditions with that ``cot_clock_mode``."""
     out: dict[tuple[str, str, str], ModelConfig] = {}
     for cfg in interactive(spec).values():
         o = cfg.orchestrator
+        if mode is not None and cfg.interactive.cot_clock_mode != mode:
+            continue
         if cfg.interactive.cot_clock is not None and (o.provider == "vllm" or o.chat_format is not None):
             out.setdefault((o.provider, o.model, o.base_url or ""), o)
     return list(out.values())
 
 
-def ping(m: ModelConfig, clocked: bool = False) -> str | None:
+def ping(m: ModelConfig, clocked: bool = False, events: bool = False) -> str | None:
     """One tiny request (1 retry, 60 s stall limit, 30 s retry budget); the error, or None. ``clocked``: through
     the clock in the reasoning (raw completions with a tool and a stamp a second: vLLM's /tokenize, /detokenize
-    and /v1/completions, or Prime's /completions with the prompt rendered by the model's chat_format)."""
+    and /v1/completions, or Prime's /completions with the prompt rendered by the model's chat_format); ``events``:
+    the event clock's request instead (one line written where the reasoning starts, no stops)."""
     client = ChatClient(dataclasses.replace(m, max_output_tokens=256, max_retries=1, request_timeout_sec=60.0,
                                             retry_budget_sec=30.0))
-    kw = {"clock": CotClock(stamp=lambda t: "[0:00 elapsed]", every_sec=1.0)} if clocked else {}
+    clock = CotClock(stamp=lambda t: "[0:00 elapsed]", every_sec=math.inf, events=((time.time(), "wait ended"),)) \
+        if events else CotClock(stamp=lambda t: "[0:00 elapsed]", every_sec=1.0)
+    kw = {"clock": clock} if clocked else {}
     tools = [ToolSpec("wait", "Pause.", {"type": "object", "properties": {}})] if clocked else []
     try:
         client.complete("You are a connectivity check.", [Message("user", "Reply with the single word OK.")], tools,
@@ -922,15 +928,17 @@ def _preflight(spec: Spec, oracle: bool) -> int:
         t0 = time.time()
         err = ping(m)
         check(f"request {m.model}", err is None, err or f"answered in {time.time() - t0:.1f}s")
-    for m in clock_models(spec):
-        t0 = time.time()
-        err = ping(m, clocked=True)
-        check(f"request {m.model} with the clock in the reasoning", err is None,
-              err or f"answered in {time.time() - t0:.1f}s")
-        if m.chat_format is not None:  # the clock renders the prompt itself: it must be the twins' prompt
-            err = parity(m)
-            check(f"prompt of {m.model} rendered as {m.chat_format}", err is None,
-                  err or "the chat endpoint counts the same prompt tokens")
+    parity_done: set[str] = set()
+    for mode, what in (("interval", "the clock in the reasoning"), ("events", "the event clock")):
+        for m in clock_models(spec, mode):
+            t0 = time.time()
+            err = ping(m, clocked=True, events=mode == "events")
+            check(f"request {m.model} with {what}", err is None, err or f"answered in {time.time() - t0:.1f}s")
+            if m.chat_format is not None and m.model not in parity_done:  # the clock renders the prompt itself:
+                parity_done.add(m.model)  # it must be the twins' prompt
+                err = parity(m)
+                check(f"prompt of {m.model} rendered as {m.chat_format}", err is None,
+                      err or "the chat endpoint counts the same prompt tokens")
     if oracle and all(results):
         job_dir = spec.jobs_dir / "_oracle"
         if job_state(job_dir)[0] == "complete" and not _unsolved(spec, job_dir):
