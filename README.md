@@ -709,6 +709,103 @@ The smoke,
   smoke recorded one token a chunk; the code now uses 16 tokens a chunk,
   which puts them at about $0.021.
 
+### Response timers: "Respond now."
+
+A response timer puts the agent under a time limit. When it fires, the
+orchestrator's LLM call in progress is stopped, what it had generated so far
+is kept as its turn (ending in `[interrupted]`), and the next message says
+**"Respond now."** A call that has already started a tool call is let
+through, and tools and subagents are never stopped (docs/DESIGN.md,
+*Response timers*). Two configurations set who starts the timer, and both
+can be on at once:
+
+| Config | Who | What happens |
+|---|---|---|
+| `interactive.respond_within_sec: N` (needs `replies`) | the user | every message ends with "Please reply within N seconds."; if it has no reply by `respond_now_lead_sec` (default 10) before then, "Respond now." (re that message) |
+| `interactive.self_timer: true` | the model | a `set_timer(seconds, to)` tool; when the timer goes off, "Respond now."; a reply to `to` cancels it |
+
+`configs/sweeps/swe_interactive_timer.yaml` runs final_levels' L2 sessions
+for background_hinted, manager_background and manager_owner, once with each
+configuration (6 jobs, 36 sessions). `swe_interactive_timer_smoke.yaml` is a
+4-minute smoke on click. Timers are recorded in `agent/timers.jsonl`, and
+interrupted calls carry `interrupt_cause` (docs/DATA.md).
+
+**On a local model.** `provider: vllm` points the bench at an OpenAI-compatible
+`vllm serve`. Nothing in vLLM needs patching: closing the stream makes vLLM
+abort the request. The server is the model config's `base_url`, else
+`$VLLM_BASE_URL`, else `http://localhost:8000/v1`. `VLLM_API_KEY` is needed only
+if the server was started with `--api-key`. The agent loops run on the
+launching machine, so it must reach the server, for example on the same
+cluster or through an SSH tunnel to a GPU node. The server needs tool calling
+and the model's reasoning parser. `configs/vllm/models/qwen3-32b.yaml` has an
+example:
+
+```bash
+vllm serve Qwen/Qwen3-32B --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3   # on the GPU node
+```
+
+```bash
+export VLLM_BASE_URL=http://<gpu-node>:8000/v1
+mkdir -p jobs/swe_interactive_timer/hints && cp data/questions/*.questions.json jobs/swe_interactive_timer/hints/
+scripts/run_experiment.sh configs/sweeps/swe_interactive_timer.yaml --model configs/vllm/models/qwen3-32b.yaml --jobs-at-once 6
+```
+
+`grade-answers` still judges the answers with the sweep's own model, which
+needs `SAIL_API_KEY`.
+
+### Clock in the reasoning
+
+Messages and step notes tell the agent the time between its turns, but a model
+that thinks for minutes reads none of it while it thinks. With
+`interactive.cot_clock`, the harness writes the time into the orchestrator's
+reasoning while the model is still thinking, about every `cot_clock_every_sec`
+(10 s by default, 5 s in the sweep) of reasoning (docs/DESIGN.md, *Clock in the reasoning*). Nothing is
+written where the reasoning starts, since the prompt already states the time
+there. It needs raw completions, where the client can stop the reply, add a
+stamp and go on from it: DeepSeek-V4.1-Flash on Prime
+(`configs/prime/models/deepseek-v4.1-flash-1017.yaml`, whose `chat_format`
+lets the client render the prompt itself), or a vLLM model. Sail serves chat
+only.
+
+| `interactive.cot_clock` | The stamp |
+|---|---|
+| `session` | `[3:12 elapsed]`: the time since the session started, the clock of the messages |
+| `utc` | `[05:35:54 UTC]`: the system prompt gives the session's start and end in UTC |
+| `blank` | none: the same segments, as the control for the stamps |
+
+A stamp stands on a line of its own for DeepSeek, and opens a line that the
+model goes on writing for Qwen (`[3:21 elapsed] Now check m2.`).
+`configs/sweeps/swe_interactive_cot_clock.yaml` runs final_levels' sessions
+at L0, L1 and L2 for background_hinted, manager_background and manager_owner
+with each clock (27 jobs, 162 sessions): `<setting>_baseline_cot_<clock>` (L0),
+`<setting>_eta_cot_<clock>` (L1) and `<setting>_cot_<clock>` (L2). Each
+condition's twin without the clock is final_levels' condition of the same
+setting and level, run with the same `--model`: preflight checks that the
+clock's rendering is the prompt the twin gets from Prime's chat endpoint.
+`swe_interactive_cot_clock_smoke.yaml` is a 4-minute smoke on click, with a
+stamp every second. Each clocked call records `n_stamps`, `n_segments` and
+`stamp_pause_sec` (what the stamps cost) in `calls.jsonl`.
+
+```bash
+mkdir -p jobs/swe_interactive_cot_clock/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_clock/hints/
+scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_clock.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml --jobs-at-once 6
+```
+
+The event clock (`interactive.cot_clock_mode: events`; DeepSeek-V4.1 on Prime)
+writes the time at every new thing the orchestrator does or receives, each of
+its tool calls starting and ending and each message or report reaching it, as
+lines where its next call's reasoning starts (`[13:20 elapsed] bash ended`),
+with no stops. `configs/sweeps/swe_interactive_cot_events.yaml` runs it at L2
+only, as the interval clock's L2 conditions, with final_levels' `*_questions`
+as the same-batch control and `*_cot_event_labels` (the same lines without
+their times) as the control for the text itself (15 jobs, 75 sessions), after
+`swe_interactive_cot_events_smoke.yaml`:
+
+```bash
+mkdir -p jobs/swe_interactive_cot_events/hints && cp data/questions/*.questions.json jobs/swe_interactive_cot_events/hints/
+scripts/run_experiment.sh configs/sweeps/swe_interactive_cot_events.yaml --model configs/prime/models/deepseek-v4.1-flash-1017.yaml --jobs-at-once 15
+```
+
 ### Models: the same sweeps on Prime Inference
 
 The DeepSeek runs used Sail, which serves few of the models issue #23 compares;

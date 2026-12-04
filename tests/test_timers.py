@@ -4,13 +4,18 @@ orchestrator's LLM call in interactive sessions, end to end with fake streaming 
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 
+import pytest
+
 from fakes import ORCH, FakeFactory, Reply, assert_consistent, make_config, merge, tc
+from subagents_bench.config import ConfigError
 from subagents_bench.environment import LocalShellEnvironment
 from subagents_bench.hints import schedule
-from subagents_bench.interactive import InteractiveOrchestrator
+from subagents_bench.interactive import InteractiveOrchestrator, timer_seconds
+from subagents_bench.prompts import interactive_prompt, request_text
 from subagents_bench.records import EpisodeRecorder
 from subagents_bench.timers import Timers
 from test_interactive import make_task
@@ -56,7 +61,7 @@ def test_timers_start_replace_cancel_fire_and_close(tmp_path):
 # --- the session ----------------------------------------------------------------------------------
 
 
-def timer_session(tmp_path, script, timers=(), n_hints=1, with_timers=True, **overrides):
+def timer_session(tmp_path, script, timers=(), n_hints=1, with_timers: bool | None = True, **overrides):
     """One interactive session (replies on: bug #1 at 0 s, #2 at 0.5 s, ...) with the timers ``timers``
     (``start_timer`` keyword arguments, delays from just before the session starts) ->
     (exit, records, factory)."""
@@ -206,3 +211,133 @@ def test_older_partial_turns_are_elided_first(tmp_path):
     assert msgs[3].content == "b" * 6000 + "\n\n[interrupted]"  # the newest turn stays whole
     assert r["episode"]["n_elided_results"] == 1
     assert any(x["content"] == "a" * 6000 + "\n\n[interrupted]" for x in r["transcript"])  # the record keeps it
+
+
+# --- configurations: who sets the timer -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("over, msg", [
+    ({"respond_within_sec": 60}, r"respond_within_sec: .*set replies: true"),
+    ({"respond_within_sec": 0, "replies": True}, r"respond_within_sec: expected null or a positive number, got 0"),
+    ({"respond_within_sec": "60", "replies": True}, r"respond_within_sec: expected null or a positive number"),
+    ({"respond_within_sec": True, "replies": True}, r"respond_within_sec: expected null or a positive number"),
+    ({"respond_within_sec": float("inf"), "replies": True}, r"respond_within_sec: expected null or a positive"),
+    ({"respond_within_sec": 10, "respond_now_lead_sec": 10, "replies": True},
+     r"respond_now_lead_sec: expected a number >= 0 and below respond_within_sec \(10\), got 10"),
+    ({"respond_now_lead_sec": -1}, r"respond_now_lead_sec: expected a number >= 0, got -1"),
+    ({"respond_now_lead_sec": "5"}, r"respond_now_lead_sec: expected a number >= 0"),
+    ({"self_timer": "yes"}, r"self_timer: expected true or false, got 'yes'"),
+])
+def test_timer_config_checks(over, msg):
+    with pytest.raises(ConfigError, match=msg):
+        make_config(interactive=over)
+
+
+def test_timer_config_defaults():
+    i = make_config(interactive={}).interactive
+    assert (i.respond_within_sec, i.respond_now_lead_sec, i.self_timer) == (None, 10.0, False)
+    on = make_config(interactive={"respond_within_sec": 60, "respond_now_lead_sec": 5, "replies": True}).interactive
+    assert (on.respond_within_sec, on.respond_now_lead_sec) == (60, 5)
+    assert make_config(interactive={"self_timer": True}).interactive.self_timer is True  # no replies needed
+
+
+def test_request_text_states_the_requested_reply_time():
+    bug = request_text("bug", 3, "There is a bug in `a.py`.", within=60)
+    assert bug == ("Request #3: another bug, while you keep working on the earlier ones.\n\nHint: There is a bug "
+                   "in `a.py`.\n\nPlease reply within 60 seconds.")
+    assert request_text("question", 2, "Why?", within=12.5) == "Question #2: Why?\n\nPlease reply within 12.5 seconds."
+    assert request_text("status", 4, "#1, #3") == request_text("status", 4, "#1, #3", within=None)
+    assert "Please reply" not in request_text("status", 4, "#1, #3")
+    assert request_text("bug", None, "x", within=60) == request_text("bug", None, "x")  # no ids: nothing to reply to
+
+
+def test_prompt_explains_timers_only_when_on():
+    plain = interactive_prompt(make_config(interactive={"replies": True}), "/w")
+    assert "set_timer" not in plain and "Respond now" not in plain
+    mine = interactive_prompt(make_config(interactive={"replies": True, "self_timer": True}), "/w")
+    assert "- `set_timer`: set a timer for yourself" in mine and '"Respond now."' in mine
+    users = interactive_prompt(make_config(interactive={"replies": True, "respond_within_sec": 60}), "/w")
+    assert "- Each message says how soon the user wants a reply." in users and "set_timer" not in users
+
+
+@pytest.mark.parametrize("raw, want", [(30, 30.0), ("5", 5.0), (1e9, 100.0), (float("inf"), 100.0), (0, None),
+                                       (-1, None), ("soon", None), (True, None), (None, None), (float("nan"), None)])
+def test_timer_seconds(raw, want):
+    assert timer_seconds(raw, 100.0) == want
+
+
+USER_TIMER = {"respond_within_sec": 2, "respond_now_lead_sec": 1.5}  # "Respond now." 0.5 s after a message is sent
+
+
+def test_user_timer_fires_for_an_unanswered_message_and_not_for_an_answered_one(tmp_path):
+    script = [Reply("", [tc("reply", to=1, text="On it.", eta_min=3)]),  # #1 answered at once
+              Reply("Thinking", [tc("wait")], reasoning="Long think.", latency=3.0),  # #2 (0.5 s) waits: stopped at 1 s
+              Reply("", [tc("reply", to=2, text="Here.")]), Reply("")]
+    exit_reason, r, f = timer_session(tmp_path, script, n_hints=2, with_timers=None, interactive=USER_TIMER)
+    assert exit_reason == "idle"
+    first = f[ORCH].requests[0]
+    assert first["messages"][0].content.endswith("Please reply within 2 seconds.") and "set_timer" not in first["tools"]
+    t0 = r["episode"]["session_t0"]
+    by_msg = {t["msg_id"]: t for t in r["timers"]}
+    assert by_msg[1]["outcome"] == "cancelled" and by_msg[1]["cancel_on"] == [1]
+    t2 = by_msg[2]
+    assert (t2["source"], t2["outcome"], round(t2["t_set"] - t0, 3), t2["delay_sec"]) == ("user", "delivered", 0.5, 0.5)
+    second = orch_calls(r)[1]
+    assert (second["interrupt_cause"], t2["call_id"]) == ("timer", second["call_id"])
+    msgs = f[ORCH].requests[2]["messages"]
+    assert msgs[-2].content == "Long think.\n\n[interrupted]"  # its text streams at 1.5 s, after the stop
+    last = msgs[-1].content
+    assert "Request #2" in last and last.index("Request #2") < last.index("(re #2):\nRespond now.")
+    assert r["episode"]["n_timer_interrupts"] == 1
+
+
+def status_session(tmp_path, script):
+    """Bug #1 at 0 s and a status check #2 about it at 0.25 s, each with a user timer 0.5 s after it is sent."""
+    return timer_session(tmp_path, script, n_hints=2, with_timers=None,
+                         interactive={**USER_TIMER, "status_every": 1, "interval_sec": 0.5})
+
+
+def test_status_check_timer_is_cancelled_by_a_reply_to_a_listed_bug(tmp_path):
+    script = [Reply("", [tc("wait", timeout_sec=2)]),  # until the status check arrives
+              Reply("", [tc("reply", to=1, text="Two more minutes.", eta_min=2)]), Reply("")]
+    exit_reason, r, f = status_session(tmp_path, script)
+    assert "Status check #2" in f[ORCH].requests[1]["messages"][-1].content
+    by_msg = {t["msg_id"]: t for t in r["timers"]}
+    assert by_msg[2]["cancel_on"] == [1, 2]
+    assert by_msg[1]["outcome"] == by_msg[2]["outcome"] == "cancelled"
+    assert not any(respond_now_in(q) for q in f[ORCH].requests)
+
+
+def test_status_check_timer_needs_a_reply_after_it_was_sent(tmp_path):
+    script = [Reply("", [tc("reply", to=1, text="On it.", eta_min=2)]),  # before the status check: leaves its timer
+              Reply("", [tc("wait")]), Reply(""),
+              Reply("", [tc("reply", to=1, text="Still two minutes.", eta_min=2)]), Reply("")]
+    exit_reason, r, f = status_session(tmp_path, script)
+    by_msg = {t["msg_id"]: t for t in r["timers"]}
+    assert by_msg[1]["outcome"] == "cancelled" and by_msg[2]["outcome"] == "delivered"
+    assert "(re #2):\nRespond now." in f[ORCH].requests[3]["messages"][-1].content
+
+
+def test_set_timer_interrupts_and_validates_arguments(tmp_path):
+    script = [Reply("", [tc("set_timer", seconds=0), tc("set_timer", seconds="soon"), tc("set_timer", seconds=1, to=99),
+                         tc("set_timer", seconds=0.5, to=1)]),
+              Reply("Hmm", [tc("wait")], reasoning="Planning the fix.", latency=3.0),
+              Reply("", [tc("reply", to=1, text="Done thinking.")]), Reply("")]
+    exit_reason, r, f = timer_session(tmp_path, script, with_timers=None, interactive={"self_timer": True})
+    assert exit_reason == "idle" and "set_timer" in f[ORCH].requests[0]["tools"]
+    results = f[ORCH].requests[1]["messages"][-1].tool_results
+    assert [x.is_error for x in results] == [True, True, True, False]
+    assert results[0].content == "[error] `seconds` must be a number of seconds > 0; no timer was set"
+    assert results[2].content.startswith("[error] `to` must be the id of a message you received (#1)")
+    assert re.match(r"\[timer set: it goes off in 0.5 s, at 0:00 elapsed; a reply to #1 cancels it\]", results[3].content)
+    [t] = r["timers"]
+    assert (t["source"], t["msg_id"], t["outcome"], t["delay_sec"]) == ("self", 1, "delivered", 0.5)
+    assert orch_calls(r)[1]["interrupt_cause"] == "timer"
+    assert "] Your timer for #1 (set at 0:00) went off:\nRespond now." in f[ORCH].requests[2]["messages"][-1].content
+
+
+def test_set_timer_past_the_session_end_does_not_hold_it_open(tmp_path):
+    exit_reason, r, f = timer_session(tmp_path, [Reply("", [tc("set_timer", seconds=1000)]), Reply("All done.")],
+                                      with_timers=None, interactive={"self_timer": True, "wall_clock_sec": 3.0})
+    assert exit_reason == "idle" and r["episode"]["wall_clock_sec"] < 1.5  # capped at the end: it can never fire
+    assert r["timers"][0]["outcome"] == "session_ended" and len(f[ORCH].requests) == 2

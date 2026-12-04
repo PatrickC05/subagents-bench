@@ -18,8 +18,12 @@ SPAWN_MODES = ("blocking", "background")
 HINT_DETAILS = ("files", "tests", "report", "symptom")
 SESSION_SCOPES = ("reported", "all")
 CHANGE_KINDS = ("cancel", "undo")  # interactive.change_of_plan
+COT_CLOCKS = ("session", "utc", "blank", "labels")  # interactive.cot_clock (labels: the event clock only)
+COT_CLOCK_MODES = ("interval", "events")  # interactive.cot_clock_mode
 TOOL_NAMES = ("bash", "edit_file", "read_file", "list_dir", "search")
-PROVIDERS = ("prime", "sail")  # subagents_bench.llm.PROVIDERS
+PROVIDERS = ("prime", "sail", "vllm")  # subagents_bench.llm.PROVIDERS
+CHAT_FORMATS = ("deepseek-v4.1",)  # ModelConfig.chat_format: subagents_bench.cot_clock.CHAT_FORMATS
+CHAT_FORMAT_EFFORTS = {"deepseek-v4.1": (None, "low", "high", "max")}  # what each format renders
 
 
 class ConfigError(ValueError):
@@ -28,10 +32,12 @@ class ConfigError(ValueError):
 
 @dataclass
 class ModelConfig:
-    """A model on Prime Inference or Sail. Prices (USD per 1M tokens) only feed harbor's AgentContext cost."""
+    """A model on Prime Inference, Sail or a local vLLM server. Prices (USD per 1M tokens) only feed harbor's
+    AgentContext cost."""
 
     model: str
-    provider: str = "prime"  # prime (PRIME_API_KEY) | sail (SAIL_API_KEY)
+    provider: str = "prime"  # prime (PRIME_API_KEY) | sail (SAIL_API_KEY) | vllm (a local server; VLLM_API_KEY optional)
+    base_url: str | None = None  # vllm: the server's OpenAI base URL (.../v1); None: $VLLM_BASE_URL, else localhost:8000
     completion_window: str | None = None  # Sail's tier (X-Sail-Completion-Window; None: balanced)
     temperature: float = 0.7
     max_output_tokens: int = 4096
@@ -43,6 +49,10 @@ class ModelConfig:
     price_in: float | None = None
     price_cache_read: float | None = None
     price_out: float | None = None
+    # The model's own prompt format, for the clock in the reasoning on a provider without vLLM's /tokenize: the
+    # clock renders the conversation itself and decodes through the provider's raw /completions (Prime). Only
+    # the clock reads it; the chat path ignores it.
+    chat_format: str | None = None
 
 
 @dataclass
@@ -132,6 +142,29 @@ class InteractiveConfig:
     interrupt: bool = False
     interrupt_min_sec: float = 5.0
     interrupt_max_in_row: int = 3
+    # Response timers (docs/DESIGN.md, *Response timers*): when one fires, the orchestrator's LLM call in progress
+    # is stopped (its partial reply kept) and "Respond now." is sent. Who sets them:
+    # - the user (needs replies): every message asks for a reply within respond_within_sec of being sent; if none
+    #   came, "Respond now." fires respond_now_lead_sec before that time (a reply cancels it);
+    # - the model (self_timer): a `set_timer(seconds, to)` tool.
+    respond_within_sec: float | None = None
+    respond_now_lead_sec: float = 10.0
+    self_timer: bool = False
+    # Clock in the reasoning (docs/DESIGN.md, *Clock in the reasoning*; needs raw completions: a Prime orchestrator
+    # with a chat_format, or a vllm one): the harness writes the time into the orchestrator's reasoning while it
+    # thinks, about every cot_clock_every_sec of reasoning (none where it starts), by decoding the reply in
+    # segments (cot_clock.py). The clock: session ("[3:12 elapsed]", the time since the session started) or utc
+    # ("[05:35:54 UTC]"); blank decodes the same segments and writes nothing (the control for the stamps). null:
+    # off (the chat endpoint, as before).
+    cot_clock: str | None = None
+    cot_clock_every_sec: float = 10.0
+    # When the clock writes (docs/DESIGN.md, *Event clock*): interval, about every cot_clock_every_sec of reasoning
+    # (above); events, a line for each thing the orchestrator did or received since its previous call (each of its
+    # tool calls starting and ending, each message or subagent report delivered to it), written where each of its
+    # calls' reasoning starts ("[3:12 elapsed] bash ended"); the reply is then decoded in one segment (no stops), and
+    # cot_clock_every_sec is not used. Needs a Prime orchestrator with a chat_format. With events, cot_clock may also
+    # be labels: the same lines without their times ("bash ended"), the control for the text itself.
+    cot_clock_mode: str = "interval"
 
 
 @dataclass
@@ -234,6 +267,17 @@ def _check_model(where: str, m: ModelConfig) -> None:
         raise ConfigError(f"{where}.reasoning_effort: expected null or a level like medium, got {m.reasoning_effort!r}")
     if not isinstance(m.cache_control, bool):
         raise ConfigError(f"{where}.cache_control: expected true or false, got {m.cache_control!r}")
+    if m.base_url is not None:
+        if not (isinstance(m.base_url, str) and m.base_url.strip()):
+            raise ConfigError(f"{where}.base_url: expected null or a URL like http://localhost:8000/v1, got {m.base_url!r}")
+        if m.provider != "vllm":
+            raise ConfigError(f"{where}.base_url: only provider vllm takes a base_url (got provider {m.provider!r})")
+    if m.chat_format is not None:
+        if m.chat_format not in CHAT_FORMATS:
+            raise ConfigError(f"{where}.chat_format: {m.chat_format!r} is not null or one of {', '.join(CHAT_FORMATS)}")
+        if m.provider != "prime":
+            raise ConfigError(f"{where}.chat_format: only provider prime takes a chat_format (its raw /completions; "
+                              f"got provider {m.provider!r})")
 
 
 def _check_interactive(cfg: ExperimentConfig) -> None:
@@ -272,7 +316,8 @@ def _check_interactive(cfg: ExperimentConfig) -> None:
     if not i.replies and (i.questions_per_interval or i.status_every or i.urgent_every):
         raise ConfigError("interactive: questions, status checks and urgent bugs come with message ids and `reply`: "
                           "set replies: true")
-    for name in ("end_when_idle", "vary_order_by_round", "replies", "require_eta", "snapshots", "interrupt"):
+    for name in ("end_when_idle", "vary_order_by_round", "replies", "require_eta", "snapshots", "interrupt",
+                 "self_timer"):
         if not isinstance(getattr(i, name), bool):
             raise ConfigError(f"interactive.{name}: expected true or false, got {getattr(i, name)!r}")
     v = i.interrupt_min_sec
@@ -281,6 +326,8 @@ def _check_interactive(cfg: ExperimentConfig) -> None:
     v = i.interrupt_max_in_row
     if isinstance(v, bool) or not isinstance(v, int) or v < 1:
         raise ConfigError(f"interactive.interrupt_max_in_row: expected an integer >= 1, got {v!r}")
+    _check_timers(i)
+    _check_cot_clock(i)
     if i.require_eta and not i.replies:
         raise ConfigError("interactive.require_eta: it is a rule for `reply` to a bug: set replies: true")
     _check_changes(i)
@@ -298,6 +345,62 @@ def _check_interactive(cfg: ExperimentConfig) -> None:
                                                and cfg.subagent.spawn_mode == "background"):
         raise ConfigError("subagent.availability_hint: it tells an interactive orchestrator to hand bugs to "
                           "background subagents, so it needs interactive, topology subagents and spawn_mode background")
+
+
+def _check_timers(i: InteractiveConfig) -> None:
+    """The user's response timer: a requested reply time, and how long before it "Respond now." fires."""
+    v = i.respond_within_sec
+    if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < math.inf):
+        raise ConfigError(f"interactive.respond_within_sec: expected null or a positive number, got {v!r}")
+    if v is not None and not i.replies:
+        raise ConfigError("interactive.respond_within_sec: the user's timer is about a message, which `reply` "
+                          "answers: set replies: true")
+    lead = i.respond_now_lead_sec
+    if isinstance(lead, bool) or not isinstance(lead, (int, float)) or \
+            not 0 <= lead < (v if v is not None else math.inf):
+        below = f" and below respond_within_sec ({v:g})" if v is not None else ""
+        raise ConfigError(f"interactive.respond_now_lead_sec: expected a number >= 0{below}, got {lead!r}")
+
+
+def _check_cot_clock(i: InteractiveConfig) -> None:
+    """The clock in the reasoning: which clock, and how often. That the orchestrator is served through raw
+    completions (a vllm model, or a prime one with a ``chat_format``) is checked once ``--model`` has replaced it
+    (``cot_clock_problems``), since a sweep's own models serve chat only."""
+    if i.cot_clock is not None and i.cot_clock not in COT_CLOCKS:
+        raise ConfigError(f"interactive.cot_clock: {i.cot_clock!r} is not null or one of {', '.join(COT_CLOCKS)}")
+    v = i.cot_clock_every_sec
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < math.inf:
+        raise ConfigError(f"interactive.cot_clock_every_sec: expected a positive number, got {v!r}")
+    if i.cot_clock_mode not in COT_CLOCK_MODES:
+        raise ConfigError(f"interactive.cot_clock_mode: {i.cot_clock_mode!r} is not one of {', '.join(COT_CLOCK_MODES)}")
+    if i.cot_clock_mode == "events" and i.cot_clock is None:
+        raise ConfigError("interactive.cot_clock_mode events needs cot_clock (session, utc, blank or labels)")
+    if i.cot_clock == "labels" and i.cot_clock_mode != "events":
+        raise ConfigError("interactive.cot_clock labels is the event clock's lines without their times: it needs "
+                          "cot_clock_mode events")
+
+
+def cot_clock_problems(cfg: ExperimentConfig) -> list[str]:
+    """Why ``cfg`` cannot run its clock in the reasoning. It writes into the reply while the model generates, so it
+    decodes through raw completions: a vLLM server's (/tokenize renders the prompt), or Prime's for a model whose
+    prompt the clock renders itself (``chat_format``). Sail serves chat only."""
+    o = cfg.orchestrator
+    if cfg.interactive is None or cfg.interactive.cot_clock is None:
+        return []
+    if cfg.interactive.cot_clock_mode == "events" and not (o.provider == "prime" and o.chat_format is not None):
+        return [f"interactive.cot_clock_mode events writes where the reasoning starts, which ended Qwen3.5's reasoning "
+                f"(docs/DESIGN.md); run it on Prime with --model configs/prime/models/deepseek-v4.1-flash-1017.yaml "
+                f"(got provider {o.provider!r} for {o.model})"]
+    if o.provider == "vllm":
+        return []
+    if o.provider == "prime" and o.chat_format is not None:
+        if o.reasoning_effort not in CHAT_FORMAT_EFFORTS[o.chat_format]:
+            return [f"interactive.cot_clock: {o.model}'s chat_format {o.chat_format} renders reasoning_effort "
+                    f"{', '.join(str(e) for e in CHAT_FORMAT_EFFORTS[o.chat_format])}, not {o.reasoning_effort!r}"]
+        return []
+    return [f"interactive.cot_clock needs an orchestrator served through raw completions (got provider {o.provider!r} "
+            f"for {o.model}, no chat_format): run it with --model configs/prime/models/deepseek-v4.1-flash-1017.yaml "
+            "or configs/vllm/models/<model>.yaml"]
 
 
 def _check_changes(i: InteractiveConfig) -> None:
