@@ -8,6 +8,8 @@ model instances"), so the same-model control reads the same text, and the defaul
 
 from __future__ import annotations
 
+import time
+
 from .config import ExperimentConfig
 from .tools import truncate
 
@@ -366,11 +368,46 @@ RESPOND_NOW = "Respond now."
 USER_TIMER_EVENT = "[{at} elapsed] Message from the user{about}:\n{text}"
 SELF_TIMER_EVENT = "[{at} elapsed] Your timer{about} (set at {set_at}) went off:\n{text}"
 INTERRUPTED_TURN = "{body}\n\n[interrupted]"
+# Clock in the reasoning (interactive.cot_clock; docs/DESIGN.md, *Clock in the reasoning*): the line written into
+# the orchestrator's reasoning, and a paragraph at the end of its system prompt (only with stamps, so the prompt
+# of every other condition, the blank control included, stays as it was)
+COT_STAMP = {"session": "[{elapsed} elapsed]", "utc": "[{utc} UTC]", "blank": "", "labels": ""}  # labels: no time
+COT_CLOCK = """
+## Clock
+While you think, the time is written into your reasoning about every {every:g} seconds, {where} like \
+{example}{meaning}. These stamps come from the harness, not from you, so you can see how much time passes \
+while you think.
+"""
+COT_CLOCK_WHERE = {False: "at the start of a line,", True: "on a line of its own"}  # the model's stamp form
+COT_CLOCK_MEANING = {
+    "session": " (minutes:seconds since the session started, the clock of the messages)",
+    "utc": " (the time of day in UTC). The session started at {start} UTC and ends at {end} UTC",
+}
 
 
 def clock(sec: float) -> str:
     sec = max(0, int(sec))
     return f"{sec // 60}:{sec % 60:02d}"
+
+
+def utc_clock(t: float) -> str:
+    return time.strftime("%H:%M:%S", time.gmtime(t))
+
+
+def cot_stamp(kind: str, t: float, t0: float) -> str:
+    """The stamp for time ``t`` of a session that started at ``t0``: "[3:12 elapsed]", "[05:35:54 UTC]", or ""
+    (blank)."""
+    return COT_STAMP[kind].format(elapsed=clock(t - t0), utc=utc_clock(t))
+
+
+def cot_clock_note(kind: str, every_sec: float, t0: float, wall_clock_sec: float, own_line: bool = False) -> str:
+    """The system prompt's paragraph about the stamps ("" for blank, which writes none). ``own_line``: the model's
+    stamps stand on a line of their own (cot_clock.stamp_on_own_line), else they open a line the model goes on."""
+    if kind not in COT_CLOCK_MEANING:
+        return ""
+    meaning = COT_CLOCK_MEANING[kind].format(start=utc_clock(t0), end=utc_clock(t0 + wall_clock_sec))
+    example = cot_stamp(kind, t0 + 192, t0) if kind == "session" else "[05:35:54 UTC]"
+    return COT_CLOCK.format(every=every_sec, where=COT_CLOCK_WHERE[own_line], example=example, meaning=meaning)
 
 
 def timer_event(source: str, at: float, set_at: float, msg_id: int | None) -> str:
@@ -471,3 +508,61 @@ def _request_body(kind: str, msg_id: int | None, text: str, urgent: bool, first:
     if n_items > 1:
         return (FIRST_BUNDLE if first else URGENT_BUNDLE if urgent else NEXT_BUNDLE).format(id=msg_id, hint=text)
     return (FIRST_REQUEST if first else URGENT_REQUEST if urgent else NEXT_REQUEST).format(id=msg_id, hint=text)
+
+
+# The event clock (interactive.cot_clock_mode: events; docs/DESIGN.md, *Event clock*): one line per orchestrator
+# event, "<stamp> <label>", written where each of its calls' reasoning starts. Labels are fixed lowercase text (tool
+# names from the session's tool specs, else UNKNOWN_TOOL; message and agent ids): never model or user text.
+COT_EVENT = {
+    "tool_start": "{tool} started",
+    "tool_end": "{tool} ended",
+    "message": "message #{id} received",
+    "message_no_id": "message received",
+    "report": "report from {agent} received",
+    "timer": "timer went off",
+    "interrupted": "your response was interrupted",
+}
+UNKNOWN_TOOL = "unknown tool"
+COT_EVENTS = """
+## Clock
+When you start to think, the harness first writes into your reasoning a line for each thing that happened since \
+your last turn, with its time, each on a line of its own: {what}. For example:
+{example}
+The times are {meaning}. These lines come from the harness, not from you, so you can see when things happened and \
+how long they took. Never write such lines yourself: an event you write did not happen.
+"""
+# labels (the event clock's control for the text itself): the same lines and paragraph without any time
+COT_EVENT_LABELS = """
+## Events
+When you start to think, the harness first writes into your reasoning a line for each thing that happened since \
+your last turn, each on a line of its own: {what}. For example:
+wait started
+wait ended
+message #4 received
+These lines come from the harness, not from you, so you can see what happened. Never write such lines yourself: an \
+event you write did not happen.
+"""
+COT_EVENTS_WHAT = "each of your tool calls starting and ending, and each message or subagent report reaching you"
+COT_EVENTS_WHAT_INTERRUPTS = ("each of your tool calls starting and ending, each message or subagent report reaching "
+                              "you, a timer going off and your response being interrupted")
+COT_EVENTS_MEANING = {
+    "session": "minutes:seconds since the session started, the clock of the messages",
+    "utc": "the time of day in UTC. The session started at {start} UTC and ends at {end} UTC",
+}
+
+
+def cot_events_note(kind: str, t0: float, wall_clock_sec: float, interrupts: bool = False) -> str:
+    """The system prompt's paragraph about the event clock's lines ("" for blank, which writes none; labels's has no
+    time). ``interrupts``: message interrupts or timers are on, so their lines can come too."""
+    if kind == "labels":
+        return COT_EVENT_LABELS.format(what=COT_EVENTS_WHAT_INTERRUPTS if interrupts else COT_EVENTS_WHAT)
+    if kind not in COT_EVENTS_MEANING:
+        return ""
+    meaning = COT_EVENTS_MEANING[kind].format(start=utc_clock(t0), end=utc_clock(t0 + wall_clock_sec))
+    if kind == "session":
+        lines = [(190, "wait started"), (192, "wait ended"), (192, "message #4 received")]
+        example = "\n".join(f"{cot_stamp(kind, t0 + dt, t0)} {label}" for dt, label in lines)
+    else:
+        example = "[05:35:50 UTC] wait started\n[05:35:52 UTC] wait ended\n[05:35:52 UTC] message #4 received"
+    what = COT_EVENTS_WHAT_INTERRUPTS if interrupts else COT_EVENTS_WHAT
+    return COT_EVENTS.format(what=what, example=example, meaning=meaning)

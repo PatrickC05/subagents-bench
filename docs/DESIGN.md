@@ -349,7 +349,11 @@ note after each step is `[m:ss of 60:00 elapsed; subagents running: sub-3
 (2:10), ...; dispatch budget left: D]`. `wait(timeout_sec?)` blocks until a
 hint is due, a report is ready or the timeout passes; a reply without a
 tool call waits the same way (the end of a chat turn), recorded as a `wait`
-tool with `{"implicit": true}`. `timeout_sec` 0 or less checks once,
+tool with `{"implicit": true}`. With `interactive.replies` the user reads that text too: it is a reply
+(`via: text` in `replies.jsonl`) to each message it names (`#3`), else to the
+delivered, unanswered question it shares the most code names with, and it
+cancels that message's response timer like `reply` (PatrickC05/subagents-bench#31;
+models answer in plain text even when told to use `reply`). `timeout_sec` 0 or less checks once,
 numeric strings are read, and anything longer than the session is capped.
 The session ends at `wall_clock_sec` (a timer sets the recorder's stop
 event, every agent unwinds as on harbor's cancel, exit `deadline`) or, with
@@ -458,7 +462,7 @@ for the model's own (`Your timer for #3 ...` when it names a message).
 A timer that fires during a tool waits for the tool to end, like any
 message. A `wait` returns when a timer fires. With `end_when_idle`, a
 session stays open while a timer is pending that fires before the
-deadline. A timer that can never reach the model does not hold it open. A `reply` to a message in a
+deadline. A timer that can never reach the model does not hold it open. A reply (a `reply` call or plain text, see above) to a message in a
 timer's `cancel_on` (by default its `msg_id`) cancels it (outcome
 `cancelled`), once the timer has started and if it has not been delivered;
 a timer that fired during the call that replied is cancelled too. Timers
@@ -486,6 +490,139 @@ session. With `to`, a reply to that message cancels it. A new `set_timer`
 for the same message, or for none, replaces the earlier one. Its result
 says when the timer goes off. Bad arguments are refused with an error, and
 no timer is set.
+
+**Clock in the reasoning.** Harnesses give the model the time between turns: here, the `[m:ss elapsed]` headers
+of the messages and the note after each step. A model that thinks for minutes reads none of it while it thinks.
+With `interactive.cot_clock`, the harness writes the time into the orchestrator's reasoning while the model is
+still thinking, about every `cot_clock_every_sec` (default 10 s) of reasoning. It needs raw completions, where
+the client can stop the reply and go on from it: DeepSeek-V4.1-Flash on Prime (`--model
+configs/prime/models/deepseek-v4.1-flash-1017.yaml`, whose `chat_format` lets the client render the prompt), or
+a vllm orchestrator that thinks, such as Qwen3 or Qwen3.5. Sail serves chat only. Nothing is written where the
+reasoning starts: the prompt already states the time there (the note after each step, the messages' headers).
+In a smoke on vLLM, a stamp as Qwen3.5-9B's first line of reasoning ended its reasoning: 18 of 135 turns
+reasoned past it, against 34 of 34 for blank. A turn that ended at its stamp then sat in the next calls'
+history as `<think>\n[3:09 elapsed]\n</think>`, which the model copied. How a stamp stands depends on the model
+family (`cot_clock.ChatFormat.stamp_end`). For Qwen it opens a line, with a space after it, and the model goes on
+writing that line (`[3:21 elapsed] Now check m2.`). For DeepSeek it stands on a line of its own: in a test on
+Prime at line ends in the middle of DeepSeek-V4.1-Flash's reasoning, a stamp it had to go on from mid-line ended
+the reasoning more often (3 of 14 continuations against 0 of 14). The
+clock is `session` (`[3:12 elapsed]`, the time since the session started, the clock of the messages) or `utc`
+(`[05:35:54 UTC]`). A paragraph at the end of the system prompt says the stamps come from the harness, and with
+`utc` gives the session's start and end in UTC. `blank` decodes the same way and writes nothing, with the
+twin's prompt: the control that separates the stamps from the decoding.
+
+A request cannot take new text while it generates, so `subagents_bench/cot_clock.py` decodes the reply in
+segments. On vLLM the prompt is the conversation rendered by the server's own chat template: `/tokenize` with
+the messages and tools, as `/v1/chat/completions` would render them. Each segment streams from `/v1/completions`
+with the prompt's token ids followed by the reply so far, tokenized again. Prime has no `/tokenize`; see below. A template that ends with `<think>`
+(Qwen3.5) opens the reasoning; otherwise the client opens it (Qwen3). Once a stamp is due, the segment stops at
+the next line end, or `LINE_WAIT_SEC` (3 s) later mid-line, never inside a tag that is still streaming.
+Closing the stream makes vLLM abort the request. The next segment starts with the stamp appended, so the model
+reads the time and goes on thinking. The interval counts from the next segment's first token, so a slow
+restart (a cold cache, a busy server) never shortens a segment. The reasoning ends at `</think>`, or at a
+`<tool_call>` written before it (Qwen3.5 does this; vLLM's qwen3 parser takes it as the end too), and the
+segment then runs to the end. Each segment's `max_tokens` is what is left of `max_output_tokens` after the
+reply so far, stamps included, so the prompt plus `max_tokens` stays what one request would have. Every request
+of the call follows the chat path's retry rules. A segment that fails goes on from what it streamed rather
+than starting again.
+
+Without the chat endpoint, the client parses the reply itself. The reasoning is what comes before its end, and
+a second `</think>` after it is dropped, as vLLM drops it. The tool calls are the `<tool_call>` blocks after it,
+in Qwen3's JSON (vLLM's `hermes` parser; read first when a block starts with `{`) or Qwen3.5's
+`<function=NAME><parameter=KEY>` form (`qwen3_coder`), also without the wrapper. Parameter values are typed by
+the tool's schema the way vLLM's parser types them: the first of null, integer, number, boolean, object, array
+and string that the schema allows and the text converts to. A block that is not a call (bad JSON, no name)
+stays in the text, and so does a last block cut off at the output limit: it does not run with its arguments
+cut short, and with no other call the reply's `finish_reason` stays `length`. Once `<tool_call>` streams,
+`CallCancel.in_tool_call` is true, so a response timer lets the call act. A timer interrupt keeps the partial
+reply, stamps included, as a visible turn ending in `[interrupted]`; a message interrupt drops it, as before.
+
+On Prime (a model with `chat_format: deepseek-v4.1`), `subagents_bench/deepseek_v41.py` renders the
+conversation itself, as DeepSeek's reference encoder does (`encoding/encoding.py` of the model repository; the
+tests check its own test case): the effort line (`high` is a budget of 75), the tools paragraph, every turn's
+earlier reasoning (tools are present, so none is dropped), tool results as `<tool_result>` blocks in a user
+turn, and `<｜Assistant｜><think>` at the end. Each segment streams from Prime's `/api/v1/completions` with that
+text and the reply so far. Prime merges up to about 20 tokens into a chunk, so the client asks for logprobs and
+feeds a chunk token by token: a stamp then still comes at a line end, and what the chunk streamed past it is
+dropped (`n_dropped_tokens`; the next segment generates it again). Prime refuses `return_token_ids`; the tokens
+are counted from the logprobs' token texts instead. The reasoning ends at `</think>`. A DSML block written
+before it stays reasoning, as in DeepSeek's encoder. The tool calls are the `<｜DSML｜ calls>` block after it:
+a `string="true"` parameter is the text as is, any other is JSON. A block cut off at the output limit stays in
+the text, as for Qwen. The prompt must be the one the chat path's twin sees. Prime's chat endpoint counted the
+same prompt tokens as this rendering for conversations with tools, earlier reasoning and tool results, and the
+two share Prime's prefix cache. Preflight checks this once per sweep (`cot_clock.prompt_parity`): a conversation
+with earlier reasoning, a tool call, its result and a later message, sent to both.
+
+Earlier reasoning goes to a vllm server under both `reasoning_content` and `reasoning`, on the chat path too
+(`llm.vllm_message`). vLLM 0.13-0.15 read either key, 0.16-0.21 read only `reasoning` (so the chat path's
+`reasoning_content` alone was dropped from the prompt), and from 0.22 the chat endpoint renames
+`reasoning_content` but `/tokenize` does not. With both, a clocked condition and its twin render the same
+history on every version.
+
+A stamp costs the prefill that the prefix cache misses, and on vLLM a `/tokenize` round trip. Prime caches the
+prompt in blocks of 128 tokens, so a stamp there re-reads almost all of it from the cache (about 0.4-0.5 s a stop
+in the smoke). On a full-attention model
+(Qwen3-32B) every full block before the stamp is cached. Qwen3.5 is a hybrid model: vLLM before 0.26 runs it
+without prefix caching unless the server is started with `--enable-prefix-caching`, and then every stamp
+prefills the whole conversation again. `calls.jsonl` records each clocked call's `n_segments`, `n_stamps`,
+`segment_prompt_tokens` and `stamp_pause_sec`, the time from stopping a segment to the next one's first token.
+`prompt_tokens` counts the conversation once, and `cached_tokens` is the cache of the last segment that reported
+usage (only a segment that runs to the end does), at most `prompt_tokens`. The cost fields price the conversation
+once; the re-sent prompts of the other segments (`segment_prompt_tokens`, mostly cached) and `n_dropped_tokens`
+are not priced. Each segment asks for the token ids of what it streams (`return_token_ids`, vLLM 0.10.2+),
+since a segment stopped for a stamp reports no usage. `completion_tokens` counts the model's own ids (with the
+stop token, as the chat endpoint does; the stamps are prompt, not output), and `reasoning_tokens` counts them as
+vLLM's qwen3 parser does for the chat endpoint: the ids before the first `</think>` or `<tool_call>` id, except
+`<think>`, `</tool_call>` and the stop token. The tags' ids are looked up once per client with `/tokenize`.
+`tokens_estimated` is true only when they are not one token each (the reasoning's count is then the ids streamed
+while it was open), or on a server that returns no ids (the counts are then its chunks, one token each on vLLM,
+where no usage came). An interrupted clocked call records the same output counts up to the cut. On Prime the
+counts come from the logprobs' token texts (`completion_tokens` with the stop token, `reasoning_tokens` before
+`</think>`). Prime's chat endpoint counts `reasoning_tokens` differently, so compare a clocked condition's with
+blank's, not with the chat twin's. Only a segment that runs to the end reports usage, so a call decoded in more
+than one segment has as `prompt_tokens` its last segment's prompt less the reply it went on from, with the
+stamps' tokens estimated (`tokens_estimated`). The output budget is spent only by the model's own tokens, so the
+last segment always runs to the end and reports usage. An interrupted call on Prime estimates its prompt from its
+characters, as on the chat path, and its `segment_prompt_tokens` leave the conversation out. `episode.json` counts `n_cot_stamps`. A clocked call
+always has a `CallCancel`, so the session's deadline closes its stream. A sweep's own models are on Sail, so the
+check runs once `--model` has replaced them: `sweep` refuses a clocked condition without raw completions before
+it starts any job, preflight reports it, makes one clocked request and checks the prompt, and the session checks
+it again.
+
+**Event clock.** `interactive.cot_clock_mode: events` (default `interval`, the clock above) writes the time at
+every new thing the orchestrator does or receives instead of every few seconds of reasoning: each of its tool
+calls starting and ending (the `wait` after a turn without a tool call too), each user message delivered to it
+(`message #N received`, never its kind or text) and each subagent report (`report from sub-3 received`), plus,
+when they are on, a timer going off and a response being interrupted. Each is a line "<stamp> <label>" in the
+interval clock's stamp form (`[13:20 elapsed] bash ended`, `[05:48:40 UTC] message #9 received`), and every line
+since the orchestrator's previous call is written, in time order and followed by a blank line, where its next
+call's reasoning starts (after `<think>`), before the first segment: the request every continuation already sends, with no stop, no pause and no
+extra request (`CotClock.every_sec` is infinite). At L2 (no interrupts or timers; messages and reports delivered
+only between steps; the orchestrator's tools run only between its calls) every event happens between calls, so
+nothing is written while the model thinks; writing a message that came due mid-call would be a notification the
+no-clock twin and the interval clock never get. The lines are prompt, not the model's: they are never counted in
+`completion_tokens` or `reasoning_tokens` and do not spend the output budget; `prompt_tokens` (one segment: what
+Prime reports) includes them. They stay in the reasoning kept for later turns (DeepSeek-V4.1 keeps every turn's
+reasoning with tools), so a reply that did not reason is rendered as `<think>[13:20 elapsed] wait ended</think>`.
+Labels are fixed lowercase text (tool names from the session's tool specs, else `unknown tool`; integer message
+ids; agent ids of a fixed form), checked when written, since Prime reads special tokens in prompt text. blank
+takes the events and writes nothing (its prompt is the no-clock twin's): session or UTC minus blank is the lines
+and the system prompt's paragraph alone, blank minus the chat twin the raw decoding path. `cot_clock: labels` (event
+clock only) writes the same lines without their times (`bash ended`), with the paragraph less everything about time
+(`## Events`): suggested on PR #5 after the first smoke, where the lines made the orchestrator reason on almost every
+call whatever their times, so session or UTC minus labels is knowing the time, labels minus blank having text where
+the reasoning starts. calls.jsonl records `n_event_lines` and `cot_events` (every event the call took, blank's too)
+and `n_model_event_lines` (lines of the model's own that read as event lines, timed or not); `n_model_stamps` leaves
+the lines out.
+Writing where the reasoning starts is what made Qwen3.5 end its reasoning (900b13b), so it runs only on Prime with
+a chat_format (DeepSeek-V4.1), and a smoke checks the share of calls without reasoning against blank before a
+batch. In the first smoke DeepSeek did the opposite: it went on writing event lines of its own (events that did not
+happen) after a block that ended without a blank line, in 2 of 4 sessions, so the block ends with one and the
+system prompt's paragraph says never to write such lines. A message interrupt drops the partial reply and its lines, so its events open the next call again; a timer
+interrupt keeps the partial turn. The lines name messages by `#N`, so the analysis's bug acknowledgements
+(`requests._acks`) skip each turn's first `n_event_lines` lines. `configs/sweeps/swe_interactive_cot_events.yaml`
+runs it at L2 only, as the interval clock's L2 runs (the same three settings, five tasks and messages), with
+final_levels' `*_questions` as the same-batch control.
 
 **Background subagents.** With `subagent.spawn_mode: background` (parallel
 strategy only), `spawn_subagents` starts each granted instruction on a pool

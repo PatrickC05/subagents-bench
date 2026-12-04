@@ -77,6 +77,7 @@ still unwinding after harbor's cancel) are dropped.
 | `model` | model name sent to the provider (Prime Inference or Sail; the resolved config's `provider`) |
 | `t_start` | before the first attempt |
 | `t_first_chunk` | first stream chunk carrying content, reasoning or a tool call, in the successful attempt; null for a failed call (an interrupted call: in the aborted attempt, if any came) |
+| `t_reasoning_end` | when the reply's reasoning ended, in the successful attempt: the first stream chunk carrying its text or a tool call after reasoning streamed (with the clock in the reasoning, the chunk with the end of reasoning tag); `t_end` if the reply ended inside its reasoning; null without reasoning, for a failed or interrupted call, and in records written before it existed. `t_reasoning_end` minus `t_first_chunk` is the time the model spent thinking (with the clock, `stamp_pause_sec` of it in pauses) |
 | `t_end` | reply complete, or the call failed |
 | `prompt_tokens` | prompt tokens, cached ones included (0 for a failed call) |
 | `cached_tokens` | prompt tokens served from the provider's prefix cache |
@@ -89,10 +90,12 @@ still unwinding after harbor's cancel) are dropped.
 | `stream_repairs` | re-sent or clashing tool calls repaired in the stream (docs/DESIGN.md) |
 | `one_call_retry` | the reply came from a retry that asked for exactly one tool call, after a stream error once a tool call had started (Sail's Gemma-4 parsing of several tool calls in one reply; docs/DESIGN.md) |
 | `error` | null; `cancelled` (the episode stopped during the call); `interrupted` (`interactive.interrupt`: a user message aborted the orchestrator's call; not a failure); else `<ErrorClass>: <message>` (`ProviderError`, `BillingError`, `ContextLengthError`, ...) |
-| `n_chunks` | stream chunks carrying content, reasoning or a tool call (Sail: about 16 tokens each); null for a failed call |
-| `tokens_estimated` | the token counts are estimates: an interrupted call whose stream ended before the provider's usage chunk (docs/DESIGN.md, *Interrupts*); false otherwise |
+| `n_chunks` | stream chunks carrying content, reasoning or a tool call (Sail: about 16 tokens each; a clocked call on Prime: its tokens, since Prime's merged chunks are fed token by token); null for a failed call |
+| `tokens_estimated` | the token counts are estimates: an interrupted call whose stream ended before the provider's usage chunk (docs/DESIGN.md, *Interrupts*), or a call with the clock in the reasoning on a server that returned no token ids for a segment stopped for a stamp (its tokens are its chunks, one token each on vLLM) or whose reasoning tags are not one token each (its `reasoning_tokens` are then the tokens streamed while the reasoning was open), or a call on Prime decoded in more than one segment (a stamp, a blank stop or a retried segment: its `prompt_tokens` are its last segment's prompt less the reply it went on from, the stamps' tokens estimated); false otherwise |
 | `partial_text_chars`, `partial_reasoning_chars`, `prompt_chars` | interrupted calls only: the characters of text and reasoning streamed before the abort (dropped from the conversation after a message interrupt; kept after a timer interrupt, see `timers.jsonl`'s `kept_chars`), and of the request (the prompt estimate's basis) |
 | `interrupt_cause` | interrupted calls only: `message` (`interactive.interrupt`) or `timer` (a response timer fired: docs/DESIGN.md, *Response timers*); absent in records written before it existed |
+| `n_segments`, `n_stamps`, `segment_prompt_tokens`, `stamp_pause_sec`, `n_dropped_tokens`, `reasoning_after_cuts`, `n_model_stamps`, `stamp_times` | calls with the clock in the reasoning only (`interactive.cot_clock`; docs/DESIGN.md, *Clock in the reasoning*): the raw completion requests the reply was decoded in (vLLM's `/v1/completions`, Prime's `/api/v1/completions`), the stamps written into its reasoning (0 for `blank`), the prompt tokens of all of them (the prefill work; `prompt_tokens` is the conversation, once; on Prime an interrupted call's leaves the conversation out), the seconds from stopping a segment to the next one's first token (the stamps' cost), the tokens a merged chunk streamed past a stamp's point, which are not in the reply (Prime; 0 on vLLM), the reasoning tokens the model wrote after each stop for a stamp up to the next stop or the end of its reasoning (blank's stops too; 0 means it stopped thinking there), the stamp-like lines in the reasoning that the harness did not write (the model imitating the clock), and the unix time at which the harness wrote each of its stamps (the time the stamp shows, to the second: the reasoning's stamps in that order are the harness's). Such a call's `completion_tokens` are the model's own tokens with the stop token (stamps excluded), counted from the token ids vLLM returns with each chunk or the token texts in Prime's logprobs, its `reasoning_tokens` those before the reasoning's end, counted as vLLM's chat endpoint counts them (null in records written before the clock counted them; Prime's chat endpoint counts differently, so compare with blank, not with the chat twin), and its `cached_tokens` the cache of the last segment that reported usage, at most `prompt_tokens` (in older records, the first segment's when it ran to the end, else 0); absent for other calls and in records written before they existed |
+| `n_event_lines`, `cot_events`, `n_model_event_lines` | calls with the event clock only (`interactive.cot_clock_mode` events; docs/DESIGN.md, *Event clock*), with the clock fields above (`n_stamps` 0, one segment but after a retry): the lines written where the reasoning starts (0 for `blank`; `labels` writes each label without its time) and every event the call took, blank's too (`[{t, event}]`: the unix time of the event, the line's label), and the lines of the model's own reasoning, after those, that read as event lines with a time or without one (the model writing events itself; absent in records written before it existed). Such a call's `reasoning` starts with the lines (a reply that did not reason has only them, with `reasoning_tokens` 0 and `t_reasoning_end` null), its `prompt_tokens` include them (what Prime reports for its one segment), its `completion_tokens` and `reasoning_tokens` leave them out, and its `n_model_stamps` counts no line of theirs; absent for other calls |
 
 ### `tools.jsonl`: one tool call
 
@@ -182,7 +185,7 @@ the subagents still running, dispatch budget left).
 | `call_id` | the LLM call that produced an assistant message, else null |
 | `t` | when it was recorded |
 | `msg_role` | `system`, `user`, `assistant`, `tool` |
-| `content`, `reasoning` | text, and the reasoning the model streamed (sent back on later turns) |
+| `content`, `reasoning` | text, and the reasoning the model streamed (sent back on later turns); with the clock in the reasoning, the reasoning holds the stamps the harness wrote (`[3:12 elapsed]` or `[05:35:54 UTC]`): on a line of their own for DeepSeek on Prime, at the start of a line with a space after them for Qwen on vLLM (in older records, on a line of their own for Qwen too) |
 | `tool_calls` | `[{id, name, arguments}]` of an assistant message |
 | `tool_results` | `[{call_id, content, is_error}]` of a tool message (the step note is appended to the last one) |
 
@@ -209,10 +212,15 @@ never delivered (the session ended first), written when the episode ends.
 | `target_msg_id` | a cancel or undo: the `msg_id` of the bug it takes back; null otherwise (absent in records written before it existed) |
 | `msg_index`, `item`, `subtask_ids` | a bug: its message's position among the bug messages, its number in the message's list (1, 2, ...; 1 when the message has one bug) and every subtask id the message lists, in order; with `interactive.bundle: n` a message gives n records, one per bug, sharing `msg_id`, `t_ready`, `msg_index`, `subtask_ids` and `chars` (the whole message), each with its own `hint_index` (position among every bug), `item` and subtask; null otherwise (absent before bundles existed) |
 
-### `replies.jsonl`: one `reply` call (interactive episodes with `interactive.replies`)
+### `replies.jsonl`: one reply to the user (interactive episodes with `interactive.replies`)
 
-Only valid calls (`to` a delivered message's id, non-empty `text`) are
-written; a rejected call is an errored tool record. Empty otherwise.
+A reply is a `reply` call (`via: tool`) or a turn of plain text that ends without a tool call
+(`via: text`, PatrickC05/subagents-bench#31). Only valid calls (`to` a delivered message's id,
+non-empty `text`) are written; a rejected call is an errored tool record. A turn of plain text is
+written once per message it answers: each message it names (`#3`), else the delivered, unanswered
+question it shares the most code names with (backticked spans, paths and dotted names, snake_case
+and camelCase names; at least one, the later question on a tie). Text that answers no message is
+not written, nor is text written alongside a tool call or a turn cut off by a timer. Empty otherwise.
 
 | Field | Meaning |
 |---|---|
@@ -224,7 +232,8 @@ written; a rejected call is an errored tool record. Empty otherwise.
 | `text` | the message to the user |
 | `item`, `subtask_ids` | a reply to a message that lists several bugs: the bug's number it names (null: every bug of the message) and the subtask ids it is about; for a message with one bug, `item` null and `subtask_ids` that one id; null for other kinds |
 | `eta_min` | minutes from now until the bug is fixed, as a float (a numeric string is read); null when not given or not a number in [0, 10^6), in which case the tool result told the agent it was ignored |
-| `done` | true when the call passed `done` as `true`, `1` or `"true"`/`"yes"`; false when absent, `false`, `0`, `"false"`/`"no"`, or anything else (which the tool result reports as ignored) |
+| `done` | true when the call passed `done` as `true`, `1` or `"true"`/`"yes"`; false when absent, `false`, `0`, `"false"`/`"no"`, or anything else (which the tool result reports as ignored); false for plain text |
+| `via` | `tool`, a `reply` call; `text`, a turn of plain text (its `eta_min` null, `done` false, `item` null); absent before plain-text replies were recorded |
 
 With `interactive.require_eta`, a reply to a bug with no usable `eta_min` and
 without `done: true` is refused (an errored tool record), so every bug reply
@@ -262,7 +271,7 @@ per timer, written when it ends.
 | `timer_id` | `timer-1`, `timer-2`, ... in the order set |
 | `source` | `user` (a requested reply time) or `self` (the model's own timer) |
 | `msg_id` | the message the timer is about (what its delivery names); null for none |
-| `cancel_on` | message ids a `reply` to which cancels it (by default `[msg_id]`) |
+| `cancel_on` | message ids a reply to which (a `reply` call or plain text) cancels it (by default `[msg_id]`) |
 | `t_set`, `delay_sec`, `t_fire` | when it started (possibly before it was set: a user timer starts when its message is sent), its length, and when it fires (`t_set` + `delay_sec`) |
 | `outcome` | `delivered` ("Respond now." reached the orchestrator), `cancelled` (a reply first), `replaced` (a newer timer of the same source and message) or `session_ended` (still pending at the end, fired or not) |
 | `t_end` | when it was delivered, cancelled or replaced, or the session ended |
@@ -365,7 +374,9 @@ Interactive episodes add:
 | `session_t0` | the session's start: hint k is sent at `session_t0` + k x `interval_sec` |
 | `hint_order_seed` | the seed of the subtasks' order: `order_seed` + round - 1 with `vary_order_by_round` (harbor runs) |
 | `n_hints`, `n_hints_delivered` | bug hints scheduled, and delivered before the session ended (questions and status checks not counted) |
-| `n_questions`, `n_replies` | questions scheduled (inbox records of kind `question`), and `reply` calls written |
+| `n_questions`, `n_replies` | questions scheduled (inbox records of kind `question`), and replies written (`reply` calls and plain-text replies) |
+| `n_cot_stamps` | stamps written into the orchestrator's reasoning (the calls' `n_stamps`; 0 without `interactive.cot_clock`); absent in episodes written before it existed |
+| `n_cot_event_lines` | event lines written into the orchestrator's reasoning (the calls' `n_event_lines`; 0 without the event clock and for blank); absent in episodes written before it existed |
 | `n_timers`, `n_timers_fired`, `n_timers_delivered`, `n_timer_interrupts` | response timers (`timers.jsonl` records), those whose time came (`t_fire` <= `t_end`: fired, whether delivered or then cancelled by a reply or the session's end), those delivered, and LLM calls a timer interrupted (`interrupt_cause` `timer`); absent in episodes written before they existed |
 | `n_elided_results` | older tool outputs, subagent reports, turns kept from timer interrupts and reasoning replaced or dropped to stay within `max_context_chars` |
 | `end_kill` | `{ok, n_killed, error}` of killing the commands left running when the session ended (harbor runs only) |
@@ -425,7 +436,7 @@ and the earlier baseline run) is two rows, never pooled.
 | `n_subtasks`, `bugs_fixed`, `regressed` | SWE-sweep only (else empty): the task's bugs (from `tasks.json`, so a trial whose patch breaks the build, which the grader reports as 0 subtasks, keeps them), the grader's `n_resolved` (0 if a visible test regressed, as SWE-sweep's scoring counts it; reward x n_subtasks would carry the reward's rounding to 4 places), and 1 if a visible test regressed (`visible_ok` 0) |
 | `t_start`, `wall_clock_sec` | the episode's |
 | `interactive`, `n_hints`, `n_hints_delivered` | 1 for an interactive session, else 0; its hints scheduled and delivered (empty in batch episodes) |
-| `n_questions`, `n_replies` | an interactive session's questions scheduled and `reply` calls written (0 without `interactive.replies`; empty in batch episodes and in episodes written before they existed) |
+| `n_questions`, `n_replies` | an interactive session's questions scheduled and replies written, `reply` calls and plain text (0 without `interactive.replies`; empty in batch episodes and in episodes written before they existed) |
 | `steps`, `spawns`, `dispatches`, `arbitrations` | record counts |
 | `delegated` | 1 if the orchestrator spawned at least once |
 | `orch_bash_n`, `orch_bash_median_sec`, `orch_bash_max_sec`, `orch_llm_median_sec` | the orchestrator's own bash commands (count, median and longest duration) and the median duration of its successful LLM calls: what a message waits behind between its steps |
@@ -437,6 +448,7 @@ and the earlier baseline run) is two rows, never pooled.
 | `total_tokens` | prompt + completion tokens over all roles |
 | `cp_orch_llm_sec`, `cp_sub_llm_sec`, `cp_judge_llm_sec`, `cp_tool_sec` | the measured critical path split into orchestrator LLM, subagent LLM, judge + debate LLM and tool time (docs/DESIGN.md) |
 | `cp_total_sec`, `overhead_sec` | their sum, and wall clock minus it |
+| `orch_calls_ok`, `orch_zero_reasoning_frac`, `orch_zero_reasoning_frac_h1`, `orch_zero_reasoning_frac_h2`, `orch_think_mean_sec`, `orch_model_stamps`, `orch_event_lines`, `orch_model_event_lines`, `orch_stamp_pause_sec`, `orch_latency_median_sec`, `orch_reply_stamps` | the clock's health, over the orchestrator's calls without an error: their count; the share with no reasoning tokens (null counts excluded), in all and in each half of the session (split at `session_t0` + half of `wall_clock_sec`); the mean thinking time (`t_reasoning_end` − `t_first_chunk`, 0 without reasoning; NaN in records without `t_reasoning_end`); the sums of `n_model_stamps`, `n_event_lines`, `n_model_event_lines` and `stamp_pause_sec`; the median time to the first chunk (the provider's load); stamp-like text in the replies the user saw (`replies.jsonl`) |
 
 A trial without an episode has only the keys, ids and outcome columns.
 
@@ -541,6 +553,7 @@ message's kind are filled only for that kind.
 | `n_replies` | replies naming its id |
 | `reply_sec` | a bug: until the agent first acknowledged it, the first orchestrator turn after its delivery whose text, reasoning or tool calls name it (`#N`, request/bug N, or one of its tests), or a reply to it if earlier; a cancel or undo: the same, named by its own id only; a question: until the first reply naming it (the answer); a status check: until the first reply of any kind sent at or after its delivery (empty if never delivered) |
 | `user_reply_sec` | a bug, cancel or undo: until the first reply to it the user saw |
+| `think_answered`, `think_sec`, `think_net_sec`, `answer_think_sec`, `think_first_call_sec`, `think_n_calls`, `think_n_reasoned`, `think_reasoning_tokens`, `think_event_lines` | how long the orchestrator thought before answering: over its calls without an error between the message's delivery and its first reply (a question: the first reply to it, tool or text; a status check: the first reply after delivery; a bug: the first reply to it), 0.01 s of slack at each end: whether it was answered, the summed thinking time (`t_reasoning_end` − `t_first_chunk`; a call without reasoning counts 0), the same less each call's `stamp_pause_sec`, the thinking of the call that sent the reply (the reply's step, through `steps.jsonl`), of the first call in the window, the calls, those that reasoned, their reasoning tokens (comparable only between conditions on the same decoding path) and the event clock's lines; empty when never delivered or answered, or when no call fell in the window; NaN for records without `t_reasoning_end` (written before it existed) |
 | `target_msg_id`, `honoured` | a cancel or undo: the bug it takes back (its `subtask_id` is that bug's), and whether the grader's verdict shows it taken back: the bug's hidden tests fail at the end with the visible suite passing (empty without a verdict); also true for a bug that was never fixed, which `fixes.csv` tells apart |
 | `target_done_before` | a cancel or undo: the bug was said done (a `done` reply) before the change was sent |
 | `last_touch_sec`, `last_edit_sec` | a cancel or undo: until the last tool call of any agent that touched (edited) the bug's target files (hints.csv's matching), reverting included; empty if none after it was sent |
@@ -735,11 +748,18 @@ sessions stratified by task (2000 resamples).
 | `q_first_correct_60s` | the share whose first reply was correct and came within 60 s; NaN while an answered question's first reply has no verdict |
 | `q_wrong_before_correct_frac` | of the questions answered correctly, the share with a wrong reply first |
 | `q_delivery_median_sec`, `q_response_median_sec` | censored medians of `delivery_sec` and `response_sec` |
+| `q_think_n`, `q_think_mean_sec`, `q_think_mean_sec_lo`, `q_think_mean_sec_hi`, `q_think_median_sec`, `q_think_net_mean_sec`, `q_think_net_median_sec`, `q_answer_think_median_sec`, `q_think_zero_frac` | thinking before answering, over the answered questions with a known `think_sec` (`messages.csv`): their number; the mean of `think_sec` (a ratio of sums, with a 95% interval from the bootstrap over sessions stratified by task, as `q_correct_60s`; NaN with one session per task), its median, the same for `think_net_sec`, the median of `answer_think_sec`, and the share that did not think (`think_sec` 0) |
+| `base_setting`, `clock_harness`, `clock` | the setting without its clock, the clock's kind (`interval`, `event`, or `none`) and which clock (`session`, `utc`, `blank`; empty without one): `<setting>_cot_event_<clock>` is the event clock at L2 (`<setting> (<clock> event clock)`) |
+| the `orch_*` columns of `episodes.csv` | their mean over the row's sessions |
 | `q_n_elsewhere_correct` | questions with a correct reply to another id (not counted) |
 | `urgent_win_rate`, `urgent_win_rate_lo`, `urgent_win_rate_hi` | main number (L3): the win rate over every pair of a timed urgent bug and a timed L2 twin in the sweep and setting; L3 and L2 sessions resampled within each level and task |
 | `urgent_n_pairs`, `urgent_n_decisive` | those pairs, and those not 0.5 |
 | `urgent_order`, `twin_order` | `urgency.csv`'s L2 rows' `order` and `twin_order`, weighted by their `n_order_pairs` |
 | `urgent_fixed_240`, `urgent_fixed_480`, `twin_fixed_240`, `twin_fixed_480` | the share of the timed urgent bugs fixed within 240 s and 480 s, and of their timed L2 twins (each once) |
+
+### `clock_contrasts.csv` (`python -m subagents_bench.analysis.clocks DIR --batch interval=SWEEP[,SWEEP] --batch event=SWEEP`)
+
+One row per batch (a set of sweeps run together), scope (each setting, and pooled), metric (`think_sec`, `think_net_sec`, `answer_think_sec`, `think_zero` per answered L2 question; `orch_latency_median_sec` per session) and term: each arm's mean (`kind` `mean`; arms `none` for `<setting>_questions`, `session`, `utc`, `blank`, a ratio of sums) and the contrasts (`kind` `contrast`: `session-blank`, `utc-blank`, `blank-none`, `session-none`, `utc-none`), plus the cross-batch rows (batch `event-interval`: each contrast in the event batch less the same contrast in the interval batch, and the `none` arms' difference, the drift). `estimate`, `lo`, `hi` (95% percentile bootstrap over sessions, resampled within batch, arm and setting by default; `--strata` adds task), `n_sessions`, `n_questions` (empty for the per-session metric).
 
 ### `summary.json`
 
